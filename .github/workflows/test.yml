@@ -1,0 +1,18 @@
+name: Kernel checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Lean release
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y elan
+          elan toolchain install "$(cat lean-toolchain)"
+      - run: scripts/bootstrap.sh
+      - run: scripts/test.py
+      - run: scripts/fault-test.sh

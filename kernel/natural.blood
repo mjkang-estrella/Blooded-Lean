@@ -1,0 +1,36 @@
+namespace blooded
+
+// Adapted from BLean kernel/natural.blood, Apache-2.0 (see NOTICE).
+// Keep BLean's opcode numbering and enforce its operand bounds at the ABI.
+priv fn small_operation(op: u32, p: u64, q: u64) -> Option<u64> {
+    match op {
+        0 => .Some(p + q),
+        1 => .Some(if p < q { 0 } else { p - q }),
+        2 => .Some(p * q),
+        6 => .Some(if q == 0 { 0 } else { p / q }),
+        7 => .Some(if q == 0 { p } else { p % q }),
+        9 => .Some(p & q),
+        10 => .Some(p | q),
+        11 => .Some(p ^ q),
+        13 => .Some(if q > 63 { 0 } else { p >> q }),
+        _ => .None,
+    }
+}
+
+// Zero means declined (including a runtime trap). Results are below 2^62.
+@export("blooded_nat")
+pub fn reduce(op: u32, x: u64, y: u64) -> u64 {
+    if x >= 2147483648 || y >= 2147483648 { return 0 }
+    let .Some(n) = small_operation(op, x, y) else { return 0 }
+    n + 1
+}
+
+test "Lean natural number semantics" {
+    assert reduce(1, 2, 7) == 1
+    assert reduce(6, 5, 0) == 1
+    assert reduce(7, 5, 0) == 6
+    assert reduce(13, 9, 64) == 1
+    assert reduce(2, 2147483647, 2147483647) == 4611686014132420610
+    assert reduce(0, 2147483648, 1) == 0
+    assert reduce(3, 2, 3) == 0
+}

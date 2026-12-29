@@ -1,0 +1,17 @@
+Blooded-Lean
+
+kernel/natural.blood adapts small_operation from BLean (Apache License 2.0).
+https://github.com/querygraph/blean/blob/bccef604228d471ac95bc7340c908374f130a11d/kernel/natural.blood
+The C export, operand guard, return encoding and tests are local additions.
+BLean includes software adapted from Lean 4.
+
+patches/lean-4.33.1.patch modifies Lean 4's kernel/type_checker.cpp.
+https://github.com/leanprover/lean4/tree/819816b2e0a3bf405af45ae5c7af2491d8f5bee6
+Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
+Author: Leonardo de Moura
+Copyright (c) Microsoft Corporation and the Lean FRO contributors
+Apache License, Version 2.0
+
+Third-party toolchains, headers, test inputs and linked binaries are not
+distributed in this source repository. See upstream notices before distributing
+any built executable, including Lean's LICENSES and the Blood runtime license.

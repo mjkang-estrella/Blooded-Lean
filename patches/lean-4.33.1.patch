@@ -1,0 +1,48 @@
+--- a/src/kernel/type_checker.cpp
++++ b/src/kernel/type_checker.cpp
+@@ -22,6 +22,7 @@
+ #include "kernel/for_each_fn.h"
+ #include "kernel/quot.h"
+ #include "kernel/inductive.h"
++#include "adapter.hpp" // Blooded-Lean: optional Nat reducer
+ 
+ namespace lean {
+ static name * g_kernel_fresh = nullptr;
+@@ -362,6 +363,7 @@
+ }
+ 
+ expr type_checker::check(expr const & e, names const & lps) {
++    blooded::CheckTimer timer;
+     flet<names const *> updt(m_lparams, &lps);
+     return infer_type_core(e, false);
+ }
+@@ -714,20 +716,20 @@
+     } else if (nargs == 2) {
+         expr const & f = app_fn(app_fn(e));
+         if (!is_constant(f)) return none_expr();
+-        if (f == *g_nat_add) return reduce_bin_nat_op(nat_add, e, /* check_size */ true);
+-        if (f == *g_nat_sub) return reduce_bin_nat_op(nat_sub, e, /* check_size */ true);
+-        if (f == *g_nat_mul) return reduce_bin_nat_op(nat_mul, e, /* check_size */ true);
++        if (f == *g_nat_add) return reduce_bin_nat_op(blooded::operation<0>(nat_add), e, /* check_size */ true);
++        if (f == *g_nat_sub) return reduce_bin_nat_op(blooded::operation<1>(nat_sub), e, /* check_size */ true);
++        if (f == *g_nat_mul) return reduce_bin_nat_op(blooded::operation<2>(nat_mul), e, /* check_size */ true);
+         if (f == *g_nat_pow) return reduce_pow(e);
+         if (f == *g_nat_gcd) return reduce_bin_nat_op(nat_gcd, e);
+-        if (f == *g_nat_mod) return reduce_bin_nat_op(nat_mod, e);
+-        if (f == *g_nat_div) return reduce_bin_nat_op(nat_div, e);
++        if (f == *g_nat_mod) return reduce_bin_nat_op(blooded::operation<7>(nat_mod), e);
++        if (f == *g_nat_div) return reduce_bin_nat_op(blooded::operation<6>(nat_div), e);
+         if (f == *g_nat_beq) return reduce_bin_nat_pred(nat_eq, e);
+         if (f == *g_nat_ble) return reduce_bin_nat_pred(nat_le, e);
+-        if (f == *g_nat_land) return reduce_bin_nat_op(nat_land, e);
+-        if (f == *g_nat_lor)  return reduce_bin_nat_op(nat_lor, e);
+-        if (f == *g_nat_xor)  return reduce_bin_nat_op(nat_lxor, e);
++        if (f == *g_nat_land) return reduce_bin_nat_op(blooded::operation<9>(nat_land), e);
++        if (f == *g_nat_lor)  return reduce_bin_nat_op(blooded::operation<10>(nat_lor), e);
++        if (f == *g_nat_xor)  return reduce_bin_nat_op(blooded::operation<11>(nat_lxor), e);
+         if (f == *g_nat_shiftLeft) return reduce_shiftLeft(e);
+-        if (f == *g_nat_shiftRight) return reduce_bin_nat_op(lean_nat_shiftr, e);
++        if (f == *g_nat_shiftRight) return reduce_bin_nat_op(blooded::operation<13>(lean_nat_shiftr), e);
+     }
+     return none_expr();
+ }
