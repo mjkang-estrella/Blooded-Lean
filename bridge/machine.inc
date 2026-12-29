@@ -128,6 +128,7 @@ constexpr size_t retained = 1 << 20, state_words = 32;
 constexpr size_t memo_sites = 3 * 4096, first_memo = 4 << 12, max_memo = 4 << 18;
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38, cast_time = 1 << 24;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
+constexpr size_t max_terms = 1 << 20; // to keep for terms with let variables
 // Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
 // far, in seconds of processor time, which makes 4% together.
 constexpr double first_trial = 0.1, last_trial = 80, trial_share = 0.02;
@@ -1045,52 +1046,83 @@ struct Session {
     // The closed values of let variables, or none if a value depends on a
     // variable without one. The names are unique in the state.
     std::unordered_map<name, optional<expr>, NameHash> values;
+    // The same for terms with such variables. Lean asks about many terms that
+    // share most of their parts. The keys are addresses.
+    struct Address {
+        size_t operator()(expr const & e) const { return (reinterpret_cast<size_t>(e.raw()) >> 3) * 0x9e3779b97f4a7c15; }
+        bool operator()(expr const & a, expr const & b) const { return is_eqp(a, b); }
+    };
+    std::unordered_map<expr, optional<expr>, Address, Address> terms;
 
-    // Collect the variables of e that were not seen before. False if e depends
-    // on a variable without a value.
-    bool scan(expr const & e, std::vector<expr> & fresh) const {
-        bool open = false;
-        for_each(e, [&](expr const & t) {
-            if (open || !has_fvar(t)) return false;
-            if (!is_fvar(t)) return true;
-            auto it = values.find(fvar_name(t));
-            if (it == values.end()) fresh.push_back(t); else if (!it->second) open = true;
-            return false;
-        });
-        return !open;
-    }
-    expr substitute(expr const & e) const {
-        return replace(e, [&](expr const & t) -> optional<expr> {
-            if (!has_fvar(t)) return some_expr(t);
-            return is_fvar(t) ? values.find(fvar_name(t))->second : none_expr();
-        });
-    }
     // Replace let variables by their values, as Lean does when it reduces e.
     // Certificates often keep their data in such variables.
     optional<expr> close(local_ctx const & lctx, expr const & e) {
         if (!has_fvar(e)) return some_expr(e);
-        std::vector<expr> todo;
-        if (!scan(e, todo)) return none_expr();
+        if (terms.size() > max_terms) terms.clear();
+        std::vector<expr> todo{e};
+        // The closed term, or null if it is not known yet and comes first.
+        auto part = [&](expr const & t) -> optional<expr> const * {
+            auto it = terms.find(t);
+            if (it != terms.end()) return &it->second;
+            todo.push_back(t);
+            return nullptr;
+        };
         while (!todo.empty()) {
-            expr x = todo.back();
-            size_t n = todo.size();
-            if (!values.count(fvar_name(x))) {
-                optional<expr> v;
-                if (auto d = lctx.find_local_decl(x)) v = d->get_value();
-                if (v && !scan(*v, todo)) { v = none_expr(); todo.resize(n, x); }
-                if (todo.size() > n) continue; // first the variables of the value
-                values.emplace(fvar_name(x), v ? some_expr(substitute(*v)) : v);
+            if (todo.size() > max_terms) return none_expr(); // the context may have a cycle
+            expr const t = todo.back();
+            if (is_fvar(t)) {
+                auto known = values.find(fvar_name(t));
+                if (known == values.end()) {
+                    optional<expr> v;
+                    if (auto d = lctx.find_local_decl(t)) v = d->get_value();
+                    if (v && has_fvar(*v)) {
+                        auto closed = part(*v);
+                        if (!closed) continue;
+                        v = optional<expr>(*closed);
+                    }
+                    known = values.emplace(fvar_name(t), v).first;
+                }
+                terms.emplace(t, known->second);
+                todo.pop_back();
+                continue;
             }
+            expr const * parts[3];
+            unsigned n = 0;
+            switch (t.kind()) {
+            case expr_kind::App: parts[n++] = &app_arg(t); parts[n++] = &app_fn(t); break;
+            case expr_kind::Lambda: case expr_kind::Pi: parts[n++] = &binding_domain(t); parts[n++] = &binding_body(t); break;
+            case expr_kind::Let: parts[n++] = &let_type(t); parts[n++] = &let_value(t); parts[n++] = &let_body(t); break;
+            case expr_kind::MData: parts[n++] = &mdata_expr(t); break;
+            case expr_kind::Proj: parts[n++] = &proj_expr(t); break;
+            default: lean_unreachable();
+            }
+            expr closed[3];
+            bool wait = false, open = false;
+            for (unsigned i = 0; i < n && !wait && !open; ++i) {
+                if (!has_fvar(*parts[i])) { closed[i] = *parts[i]; continue; }
+                auto p = part(*parts[i]);
+                if (!p) wait = true; else if (!*p) open = true; else closed[i] = **p;
+            }
+            if (wait) continue;
+            optional<expr> r;
+            if (!open) switch (t.kind()) {
+            case expr_kind::App: r = mk_app(closed[1], closed[0]); break;
+            case expr_kind::Lambda: case expr_kind::Pi: r = update_binding(t, closed[0], closed[1]); break;
+            case expr_kind::Let: r = update_let(t, closed[0], closed[1], closed[2]); break;
+            case expr_kind::MData: r = update_mdata(t, closed[0]); break;
+            default: r = update_proj(t, closed[0]); break;
+            }
+            terms.emplace(t, r);
             todo.pop_back();
         }
-        return scan(e, todo) ? some_expr(substitute(e)) : none_expr();
+        return terms.find(e)->second;
     }
 };
 static thread_local std::vector<Session> sessions;
 
 static Session & session(void * key) {
     for (Session & s : sessions) if (s.key == key) return s;
-    sessions.push_back({key, nullptr, {}});
+    sessions.push_back({key, nullptr, {}, {}});
     return sessions.back();
 }
 static void release(void * key) {
@@ -1125,6 +1157,7 @@ template<typename F>
 static optional<expr> evaluate(environment const & env, local_ctx const & lctx, void * key, expr const & t, F const & original) {
     if (disabled || blooded::mode == blooded::Mode::original || has_loose_bvars(t) || has_mvar(t)) return none_expr();
     Session & s = session(key);
+    if (s.machine && s.machine->credit <= 0) return none_expr();
     optional<expr> closed = s.close(lctx, t);
     if (!closed) return closed;
     expr const & e = *closed;
