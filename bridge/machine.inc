@@ -118,9 +118,17 @@ public:
     void swap(Space & o) { std::swap(at, o.at); std::swap(words, o.words); std::swap(mapped, o.mapped); }
 };
 
-// Buffers survive between checks on a thread, values and code do not.
+// Buffers survive between checks. Lean starts a new thread whenever a task has
+// to wait for another one, so they do not belong to a thread.
 struct Buffers { Space heap, spare, stack, memo; std::vector<Word> code, glob; };
-static thread_local Buffers pool;
+struct Machine;
+struct Idle {
+    std::mutex lock;
+    std::vector<Machine *> machines; // see Machine::retire
+    std::vector<std::unique_ptr<Buffers>> buffers; // of other machines
+};
+static Idle & idle = *new Idle(); // threads may still run when the process ends
+constexpr size_t max_idle = 32;
 
 constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13, max_stack = 1 << 24;
 constexpr size_t retained = 1 << 20, state_words = 32;
@@ -129,6 +137,8 @@ constexpr size_t memo_sites = 3 * 4096, first_memo = 4 << 12, max_memo = 4 << 18
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38, cast_time = 1 << 24;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
 constexpr size_t max_products = 1 << 21; // words of recent results
+// Limits for translations that are kept for the next checker.
+constexpr size_t max_code = 1 << 20, max_globals = 1 << 15, max_sites = 3000;
 constexpr size_t max_terms = 1 << 20; // to keep for terms with let variables
 // Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
 // far, in seconds of processor time, which makes 4% together.
@@ -190,34 +200,63 @@ static bool usual_arithmetic(environment const & env) {
     return true;
 }
 
+// What the environment says about a name, and what the translation made of it.
+struct Fact {
+    name id;
+    optional<constant_info> info;
+    unsigned seen;                   // last checker that found the same constant
+    std::optional<bool> prop;        // see Machine::is_prop_valued
+    std::unique_ptr<Constant_> about;
+    std::vector<Fact *> behind;      // facts that `about` depends on
+    unsigned settled = 0;            // last checker that found the same for all of them
+    size_t noted = 0;                // last recording with this fact
+};
+// A name that stands for something else than it did for an earlier checker.
+struct Stale {};
+
 struct Machine {
-    environment env;
+    std::optional<environment> env;  // none between checkers
+    bool quotients = false;          // initialized in env
     std::vector<Word> code, glob, regs;
     Space heap, spare, stack, memo;
     Arena arena;
     unsigned sites = 0;              // calls that may use the memo table
     size_t kept = 0;                 // live words after the last collection
     bool full = false;               // the heap or the stack reached its limit
+    bool broken = false;             // not usable for another checker
+    size_t room[3] = {max_code, max_globals, max_sites}; // see retire
     Word st[state_words];
     std::vector<expr> sources;       // expression behind a pending global
     std::vector<char> named;         // global is a constant
     std::unordered_map<name, unsigned, NameHash> names;
     std::unordered_map<expr, unsigned, ExprHash> terms;
-    std::unordered_map<name, Constant_, NameHash> constants;
-    std::unordered_map<name, bool, NameHash> prop_valued;
+    std::unordered_map<name, Fact, NameHash> facts;
+    // Translations outlive a type checker. The next one may have another
+    // environment, so their globals are pending again until all facts they
+    // depend on are found to be the same.
+    struct Unit { Word kind = Pending, address = 0, arity = 0; std::vector<Fact *> facts; };
+    std::vector<Unit> units;         // for each global
+    std::vector<unsigned> confirmed; // globals that this checker can use
+    unsigned checker = 1;
+    std::vector<Fact *> * record = nullptr; // facts used by the current translation
+    size_t recording = 0, recordings = 0;
+    std::vector<object_ref> fresh;   // objects kept since the last checker
     std::vector<std::pair<expr, Word>> literals;
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
-    long credit = 1L << 26;          // steps that declined runs may still waste
-    long cast_credit = 1L << 29;     // steps that runs may spend mostly on comparisons
+    static constexpr long first_credit = 1L << 26, first_cast_credit = 1L << 29;
+    long credit = first_credit;      // steps that declined runs may still waste
+    long cast_credit = first_cast_credit; // steps that runs may spend mostly on comparisons
     size_t trial_cost = 0;           // heartbeats of a successful trial
     Word work = 0;                   // steps charged for translation
     Word aside = 0;                  // part of st[6] for translation, collections and GMP
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
 
-    explicit Machine(environment const & e): env(e), regs(512, 1) {
-        heap.swap(pool.heap); spare.swap(pool.spare); stack.swap(pool.stack);
-        code.swap(pool.code); glob.swap(pool.glob); memo.swap(pool.memo);
+    explicit Machine(environment const & e): env(e), quotients(e.is_quot_initialized()), regs(512, 1) {
+        {
+            std::lock_guard<std::mutex> guard(idle.lock);
+            if (!idle.buffers.empty()) { exchange(*idle.buffers.back()); idle.buffers.pop_back(); }
+        }
         if (heap.size() < first_heap) heap.resize(first_heap);
         if (stack.size() < first_stack) stack.resize(first_stack);
         code.clear(); glob.clear(); memo.resize(0);
@@ -225,44 +264,125 @@ struct Machine {
         std::fill(st, st + state_words, 0);
         st[4] = 1;
         for (int i = 0; i < 2; ++i) add_global(Unavailable, 0, 0, 0, expr(), false);
-        if (!standard(env) || !usual_arithmetic(env)) credit = 0;
+        if (!standard(e) || !usual_arithmetic(e)) { credit = 0; broken = true; }
     }
-    ~Machine() {
+    // Keep only translations and constants for the next checker, which may run
+    // on another thread. Lean counts references to an object atomically if it is
+    // marked for that.
+    bool retire() {
+        report();
+        size_t const size[] = {code.size(), sources.size(), sites};
+        if (broken || code.empty()) return false;
+        // A single proof can exceed the usual limits, but memory stays bounded.
+        if (checker == 1 && size[0] <= 4 * max_code && size[1] <= 4 * max_globals)
+            for (int i = 0; i < 3; ++i) room[i] = std::max(room[i], size[i] + size[i] / 2);
+        for (int i = 0; i < 3; ++i) if (size[i] > room[i]) return false;
+        env.reset();
+        forget();
+        for (unsigned g : confirmed) std::fill_n(glob.data() + 4 * static_cast<size_t>(g), 4, 0);
+        confirmed.clear();
+        for (Space * p : {&heap, &spare, &stack, &memo}) if (p->size() > retained) p->release();
+        if (heap.size() < first_heap) heap.resize(first_heap);
+        if (stack.size() < first_stack) stack.resize(first_stack);
+        memo.resize(0);
+        for (object_ref const & o : fresh) lean_mark_mt(o.raw());
+        fresh.clear();
+        return true;
+    }
+    // Start over with another environment.
+    bool renew(environment const & e) {
+        if (e.is_quot_initialized() != quotients || !standard(e) || !usual_arithmetic(e)) return false;
+        env = e;
+        ++checker;
+        std::fill(st, st + state_words, 0);
+        st[4] = 1;
+        std::fill(regs.begin(), regs.end(), 1);
+        kept = trial_cost = 0;
+        credit = first_credit; cast_credit = first_cast_credit;
+        work = aside = since = lost = 0;
+        return true;
+    }
+    void report() const {
         if (debug) for (size_t i = 0; i < std::min(sites, 4096u) && i < memo.size(); ++i)
             if (memo[i]) std::cerr << "machine: site " << i << " lookups=" << (memo[i] & 0xffffffff) / 16 << " hits=" << (memo[i] >> 36) << "\n";
+    }
+    ~Machine() {
         for (Space * p : {&heap, &spare, &stack, &memo}) if (p->size() > retained) p->release();
         if (code.capacity() > retained) std::vector<Word>().swap(code);
         if (glob.capacity() > retained) std::vector<Word>().swap(glob);
-        heap.swap(pool.heap); spare.swap(pool.spare); stack.swap(pool.stack);
-        code.swap(pool.code); glob.swap(pool.glob); memo.swap(pool.memo);
+        std::unique_ptr<Buffers> b(new Buffers());
+        exchange(*b);
+        std::lock_guard<std::mutex> guard(idle.lock);
+        if (idle.buffers.size() < max_idle) idle.buffers.push_back(std::move(b));
     }
     Machine(Machine const &) = delete;
+    void exchange(Buffers & b) {
+        heap.swap(b.heap); spare.swap(b.spare); stack.swap(b.stack); memo.swap(b.memo);
+        code.swap(b.code); glob.swap(b.glob);
+    }
 
     unsigned add_global(Word kind, Word a, Word b, Word c, expr const & source, bool constant) {
         unsigned g = sources.size();
         if (g >= (1u << 26)) throw Unsupported();
         glob.insert(glob.end(), {kind, a, b, c});
         sources.push_back(source);
+        fresh.push_back(source);
         named.push_back(constant);
+        units.emplace_back();
         return g;
     }
 
-    // Constants.
+    // Constants. Every question about the environment goes through `fact`.
+    struct Recording {
+        Machine & m;
+        std::vector<Fact *> * outer;
+        size_t number;
+        Recording(Machine & m, std::vector<Fact *> & to): m(m), outer(m.record), number(m.recording) {
+            to.clear();
+            m.record = &to;
+            m.recording = ++m.recordings;
+        }
+        ~Recording() { m.record = outer; m.recording = number; }
+    };
+    // The same object means the same constant, because `info` keeps it alive.
+    void confirm(Fact & f) {
+        if (f.seen == checker) return;
+        auto info = env->find(f.id);
+        if (bool(info) != bool(f.info) || (info && info->raw() != f.info->raw())) throw Stale();
+        f.seen = checker;
+    }
+    void settle(Fact & f) {
+        if (f.settled == checker) return;
+        confirm(f);
+        for (Fact * b : f.behind) confirm(*b);
+        f.settled = checker;
+    }
+    Fact & fact(name const & n) {
+        auto it = facts.find(n);
+        if (it == facts.end()) {
+            it = facts.emplace(n, Fact{n, env->find(n), checker}).first;
+            fresh.push_back(n);
+            if (it->second.info) fresh.push_back(*it->second.info);
+        } else confirm(it->second);
+        Fact & f = it->second;
+        if (record && f.noted != recording) { record->push_back(&f); f.noted = recording; }
+        return f;
+    }
     static expr const & codomain(expr const & t) {
         expr const * p = &t;
         while (is_pi(*p) || is_mdata(*p)) p = is_pi(*p) ? &binding_body(*p) : &mdata_expr(*p);
         return *p;
     }
     bool is_prop_valued(name const & n) {
-        auto it = prop_valued.find(n);
-        if (it != prop_valued.end()) return it->second;
-        bool r = false;
-        if (auto info = env.find(n)) {
-            expr const & c = codomain(info->get_type());
-            r = is_sort(c) && is_zero(sort_level(c));
+        Fact & f = fact(n);
+        if (!f.prop) {
+            f.prop = false;
+            if (f.info) {
+                expr const & c = codomain(f.info->get_type());
+                f.prop = is_sort(c) && is_zero(sort_level(c));
+            }
         }
-        prop_valued.emplace(n, r);
-        return r;
+        return *f.prop;
     }
     // Arguments that are types, type families or proofs cannot influence the
     // value. If one is demanded anyway, for instance by Acc.rec, the run declines.
@@ -299,7 +419,7 @@ struct Machine {
             if (recursion) return true;
             name const & n = const_name(e);
             if (n.is_string() && n.get_string() == "brecOn") return false;
-            auto info = env.find(n);
+            auto const & info = fact(n).info;
             // Casts are resolved where their types are known.
             return !info || !info->is_recursor() || info->to_recursor_val().is_k();
         }
@@ -333,7 +453,7 @@ struct Machine {
         if (r->k) {
             // Not all inductive propositions with rule K are equalities.
             if (r->motives != 1 || r->minors != 1 || length(v.get_rules()) != 1) return nullptr;
-            auto c = env.find(head(v.get_rules()).get_cnstr());
+            auto const & c = fact(head(v.get_rules()).get_cnstr()).info;
             if (!c || !c->is_constructor() || c->to_constructor_val().get_nfields() != 0) return nullptr;
             expr const * t = &c->get_type();
             for (unsigned i = 0; i < r->params; ++i, t = &binding_body(*t)) if (!is_pi(*t)) return nullptr;
@@ -342,7 +462,7 @@ struct Machine {
             r->lparams = c->get_lparams();
             for (unsigned i = r->indices; i-- > 0; t = &app_fn(*t)) r->targets[i] = app_arg(*t);
             // Often the type of an index is itself a parameter or index.
-            auto induct = env.find(v.get_major_induct());
+            auto const & induct = fact(v.get_major_induct()).info;
             if (!induct || induct->get_lparams() != r->lparams) return nullptr;
             std::vector<expr const *> context;
             for (expr const * p = &induct->get_type(); is_pi(*p); p = &binding_body(*p)) {
@@ -358,7 +478,7 @@ struct Machine {
             if (r->sorts.size() != r->indices) return nullptr;
         }
         for (recursor_rule const & rule : v.get_rules()) {
-            auto c = env.find(rule.get_cnstr());
+            auto const & c = fact(rule.get_cnstr()).info;
             if (!c || !c->is_constructor() || c->to_constructor_val().get_cidx() != r->rules.size()) return nullptr;
             unsigned fields = rule.get_nfields();
             if (fields > 100) return nullptr;
@@ -379,10 +499,12 @@ struct Machine {
         return r;
     }
     Constant_ const & constant(name const & n) {
-        auto it = constants.find(n);
-        if (it != constants.end()) return it->second;
-        Constant_ c;
-        auto info = env.find(n);
+        Fact & f = fact(n);
+        if (f.about) { settle(f); return *f.about; }
+        Recording facts(*this, f.behind);
+        std::unique_ptr<Constant_> about(new Constant_());
+        Constant_ & c = *about;
+        auto const & info = f.info;
         if (info && !info->is_unsafe()) {
             c.universes = length(info->get_lparams());
             c.op = c.universes ? None : nat_op(n);
@@ -407,19 +529,22 @@ struct Machine {
                 c.rec = recursor(info->to_recursor_val(), info->get_type());
                 c.induct = info->to_recursor_val().get_major_induct();
                 if (c.rec) { c.kind = Constant_::Rec; c.arity = c.rec->major + 1; }
-            } else if (env.is_quot_initialized() && n == name{"Quot", "mk"}) {
+            } else if (quotients && n == name{"Quot", "mk"}) {
                 c.kind = Constant_::Ctor; c.params = 2; c.fields = 1; c.arity = 3; c.induct = name("Quot");
-            } else if (env.is_quot_initialized() && n == name{"Quot", "lift"}) {
+            } else if (quotients && n == name{"Quot", "lift"}) {
                 c.kind = Constant_::Lift; c.arity = 6;
             }
         }
-        return constants.emplace(n, std::move(c)).first->second;
+        fresh.push_back(c.induct); // the others are part of the constants that were looked up
+        f.about = std::move(about);
+        f.settled = checker;
+        return *f.about;
     }
     // The constructor of a type with only one, at its own universe parameters.
     expr pattern(name const & n) {
-        auto info = env.find(n);
+        auto info = fact(n).info;
         if (info && info->is_inductive() && length(info->to_inductive_val().get_cnstrs()) == 1)
-            info = env.find(head(info->to_inductive_val().get_cnstrs()));
+            info = fact(head(info->to_inductive_val().get_cnstrs())).info;
         if (!info) throw Unsupported();
         return mk_constant(info->get_name(), lparams_to_levels(info->get_lparams()));
     }
@@ -451,13 +576,16 @@ struct Machine {
         auto & known = const_cast<Constant_ &>(c).instances;
         for (auto const & i : known) if (i.first == ls) return i.second;
         if (length(ls) != length(c.lparams)) throw Unsupported();
+        if (known.size() >= 100) known.clear();
         known.push_back({ls, instantiate_lparams(c.value, c.lparams, ls)});
+        fresh.push_back(ls);
+        fresh.push_back(known.back().second);
         return known.back().second;
     }
     unsigned global(name const & n) {
+        Constant_ const & c = constant(n);
         auto it = names.find(n);
         if (it != names.end()) return it->second;
-        Constant_ const & c = constant(n);
         unsigned g;
         expr e = mk_constant(n);
         if (c.op != None) g = add_global(Pending, 0, 0, 0, e, true);
@@ -487,7 +615,7 @@ struct Machine {
         code.resize(at + 1 + len);
         export_limbs(n, code.data() + at + 1, len);
         Word w = (static_cast<Word>(at) << 3) | 6;
-        if (literals.size() < 256) literals.push_back({e, w});
+        if (literals.size() < 256) { literals.push_back({e, w}); fresh.push_back(e); }
         return w;
     }
     static void export_limbs(nat const & n, Word * out, size_t len) {
@@ -800,7 +928,21 @@ struct Machine {
         while (!literals.empty() && (literals.back().second >> 3) >= size) literals.pop_back();
         code.resize(size);
     }
+    // Make a pending global usable.
     void compile(unsigned g) {
+        if (units.at(g).kind == Pending) translate(g);
+        else {
+            for (Fact * f : units[g].facts) settle(*f);
+            count(stats.reused, 1);
+        }
+        Unit const & u = units[g];
+        Word * p = glob.data() + 4 * static_cast<size_t>(g);
+        p[0] = u.kind; p[1] = u.address; p[2] = u.arity; p[3] = u.kind == Constant ? u.address : 0;
+        confirmed.push_back(g);
+    }
+    void translate(unsigned g) {
+        std::vector<Fact *> used;
+        Recording recording(*this, used);
         expr e = sources.at(g);
         unsigned arity = 0;
         Word address = 0;
@@ -824,10 +966,8 @@ struct Machine {
         }
         count(stats.units, 1);
         count(stats.code_words, code.size() - before);
-        Word * p = glob.data() + 4 * static_cast<size_t>(g);
-        if (!address || code.size() > (1u << 27)) p[0] = Unavailable;
-        else if (arity) { p[0] = Function; p[1] = address; p[2] = arity; }
-        else { p[0] = Constant; p[1] = p[3] = address; }
+        if (!address || code.size() > (1u << 27)) units[g] = {Unavailable, 0, 0, std::move(used)};
+        else units[g] = {arity ? Function : Constant, address, arity, std::move(used)};
     }
 
     Word const * wide() const { static const Word nothing = 0; return arena.data ? arena.data : &nothing; }
@@ -915,7 +1055,7 @@ struct Machine {
         heap.resize(first_heap);
         stack.resize(first_stack);
         if (memo.size() > memo_sites + first_memo) { memo.release(); memo.resize(memo_sites + first_memo); }
-        if (credit <= 0) { std::vector<Word>().swap(code); std::vector<Word>().swap(glob); }
+        if (credit <= 0 && code.size() > max_code) { std::vector<Word>().swap(code); std::vector<Word>().swap(glob); }
     }
 
     optional<expr> result() {
@@ -924,7 +1064,7 @@ struct Machine {
         if ((v & 7) != 2) return none_expr();
         size_t g = v >> 3;
         if (glob[4 * g] != Nullary || !named[g]) return none_expr();
-        auto info = env.find(const_name(sources[g]));
+        auto info = env->find(const_name(sources[g]));
         if (!info || length(info->get_lparams()) != 0) return none_expr();
         return some_expr(sources[g]);
     }
@@ -981,7 +1121,7 @@ struct Machine {
         scope_heartbeat used(0);
         scope_max_heartbeat most(budget);
         try {
-            expr r = type_checker(env).whnf(e);
+            expr r = type_checker(*env).whnf(e);
             trial_cost = heartbeats();
             if (is_atom(r)) return some_expr(r);
         } catch (throwable &) {}
@@ -1079,7 +1219,7 @@ struct Machine {
             // Lean's own reduction must find the counter unchanged if it has to
             // start over. Every limit except cancellation declines.
             scope_heartbeat scope(0);
-            auto give_up = [&] { restore.ok = restore.intact = false; credit = 0; reason = "resource limit"; };
+            auto give_up = [&] { restore.ok = restore.intact = false; credit = 0; broken = true; reason = "resource limit"; };
             try { r = attempt(e, reason, restore.intact, restore.ok, limit); }
             catch (throwable &) { give_up(); }
             catch (std::bad_alloc &) { give_up(); }
@@ -1202,9 +1342,24 @@ static Session & session(void * key) {
     sessions.push_back({key, nullptr, {}, {}});
     return sessions.back();
 }
+static std::unique_ptr<Machine> machine(environment const & env) {
+    std::unique_ptr<Machine> m;
+    {
+        std::lock_guard<std::mutex> guard(idle.lock);
+        if (!idle.machines.empty()) { m.reset(idle.machines.back()); idle.machines.pop_back(); }
+    }
+    if (!m || !m->renew(env)) { m.reset(); m.reset(new Machine(env)); }
+    return m;
+}
 static void release(void * key) {
-    for (size_t i = sessions.size(); i-- > 0;)
-        if (sessions[i].key == key) sessions.erase(sessions.begin() + i);
+    for (size_t i = sessions.size(); i-- > 0;) {
+        if (sessions[i].key != key) continue;
+        std::unique_ptr<Machine> m = std::move(sessions[i].machine);
+        sessions.erase(sessions.begin() + i);
+        try { if (!m || !m->retire()) continue; } catch (std::bad_alloc &) { continue; }
+        std::lock_guard<std::mutex> guard(idle.lock);
+        if (idle.machines.size() < max_idle) idle.machines.push_back(m.release());
+    }
 }
 
 static bool is_atom(expr const & e) {
@@ -1238,8 +1393,16 @@ static optional<expr> evaluate(environment const & env, local_ctx const & lctx, 
     optional<expr> closed = s.close(lctx, t);
     if (!closed) return closed;
     expr const & e = *closed;
-    if (!s.machine) s.machine.reset(new Machine(env));
-    auto r = s.machine->run(e);
+    if (!s.machine) s.machine = machine(env);
+    optional<expr> r;
+    try { r = s.machine->run(e); }
+    catch (Stale &) {
+        // Start over without the translations of earlier checkers.
+        count(stats.stale, 1);
+        s.machine.reset();
+        s.machine.reset(new Machine(env));
+        r = s.machine->run(e);
+    }
     if (!r) return r;
     if (blooded::mode == blooded::Mode::blood) {
         count(stats.delegated, 1);

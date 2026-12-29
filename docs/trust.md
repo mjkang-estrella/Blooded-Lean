@@ -56,8 +56,15 @@ constant. The points that need care are listed here.
   machine declines, unless it does not need the value at all.
 - **Reuse.** A recorded call is reused only for the same function and arguments,
   compared structurally after the hash. Its value does not depend on erased
-  arguments, because a run that needs one declines. Values die with the type checker state
-  that owns Lean's own caches.
+  arguments, because a run that needs one declines. Values die with the type
+  checker state that owns Lean's own caches.
+- **Reuse of translations.** Code outlives the type checker. It depends on the
+  environment only through constants that the translation looked up by name. All
+  lookups go through one function that records them, and another checker uses the
+  code only if each name still refers to the same object, or is still missing. The
+  machine keeps these objects alive, so an address cannot refer to something new.
+  A machine moves to another thread only after all Lean objects it holds were
+  marked for atomic reference counts.
 
 The machine can succeed on a term where official Lean runs out of heartbeats,
 memory or stack, and heartbeats are counted differently. Such a proof still
@@ -96,7 +103,8 @@ to repeated work under resource limits.
 - [tests/fuzz.py](../tests/fuzz.py) generates well-typed programs from a seed.
   Its own interpreter and official Lean must agree on every value first.
   [tests/fuzz_long.py](../tests/fuzz_long.py) does the same for arithmetic on
-  numbers of up to 80,000 bits.
+  numbers of up to 80,000 bits. [tests/fuzz_names.py](../tests/fuzz_names.py)
+  walks through environments that define the same names in different ways.
 - [scripts/fault-test.sh](../scripts/fault-test.sh) links a substitute that
   calls every proposition true. Shadow mode must report it and reject the proof.
   With an injected trap, blood mode must fall back and reject.

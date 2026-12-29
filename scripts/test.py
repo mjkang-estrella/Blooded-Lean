@@ -26,6 +26,8 @@ partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque
                    "InvalidResidueLimits"}
 # Programs that the kernel's own reduction finishes sooner.
 outrun = {"Trial"}
+# Programs with different constants of the same name, see Machine::retire.
+same_names = {"SameNames", "InvalidSameNames"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):
@@ -34,8 +36,9 @@ def lean(exe, source, mode="original", cache="standard", limit=170):
     return subprocess.run([exe, "-j2", source], env=env, cwd=root, text=True, capture_output=True, timeout=limit)
 
 
-def check(source, cache="standard"):
+def check(source, cache="standard", renamed=False):
     valid = not source.stem.startswith("Invalid")
+    renamed |= source.stem in same_names
     reference = lean(stock, source)
     if reference.returncode != (0 if valid else 1):
         raise RuntimeError(f"{source}: unexpected stock verdict\n{reference.stdout}{reference.stderr}")
@@ -52,6 +55,7 @@ def check(source, cache="standard"):
                 or bool(used) != (mode != "original" and source.stem not in stuck)
                 or (stats["declined"] and source.stem not in partial)
                 or (mode != "original" and source.stem in outrun and not stats["outrun"])
+                or (mode != "original" and renamed and not (stats["stale"] and stats["reused"]))
                 or any(activity) != (cache == "compact" and mode != "blood")):
             raise RuntimeError(f"{source} {mode}: unexpected counters\n{run.stderr}")
         lines.append(f"{mode} {used}+{stats['declined']}")
@@ -78,6 +82,11 @@ def main():
         subprocess.run([sys.executable, root / "tests/fuzz_long.py", "--seed", str(seed), "--out", path], check=True)
         return check(path)
 
+    def fuzz_names(seed):
+        path = generated / f"Names{seed}.lean"
+        subprocess.run([sys.executable, root / "tests/fuzz_names.py", "--seed", str(seed), "--out", path], check=True)
+        return check(path, renamed=True)
+
     arithmetic = root / "benchmarks/Arithmetic.lean"
     invalid = root / ".build/InvalidCache.lean"
     invalid.write_text(arithmetic.read_text().replace("= true := by", "= false := by"))
@@ -86,6 +95,7 @@ def main():
         jobs = [pool.submit(check, source) for source in sources]
         jobs += [pool.submit(fuzz, seed) for seed in range(args.first_seed, args.first_seed + args.seeds)]
         jobs += [pool.submit(fuzz_long, seed) for seed in range(args.first_seed, args.first_seed + args.seeds)]
+        jobs += [pool.submit(fuzz_names, seed) for seed in range(args.first_seed, args.first_seed + args.seeds)]
         jobs += [pool.submit(check, source, "compact") for source in (arithmetic, invalid)]
         try:
             for job in jobs:

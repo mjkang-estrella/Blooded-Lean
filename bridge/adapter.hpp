@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace blooded {
 enum class Mode { original, shadow, blood };
@@ -24,15 +26,16 @@ static const bool profile = std::getenv("BLOODED_PROFILE") != nullptr;
 struct Stats {
     // Times are inclusive and accumulate across worker threads.
     std::atomic<unsigned long> checks{}, check_ns{}, delegated{}, compared{}, declined{}, traps{}, mismatches{},
-        steps{}, units{}, code_words{}, collections{}, copied_words{}, peak_words{}, host_ops{}, outrun{};
+        steps{}, units{}, code_words{}, collections{}, copied_words{}, peak_words{}, host_ops{}, outrun{}, reused{}, stale{};
     ~Stats() {
         if (profile)
             std::fprintf(stderr, "blooded checks=%lu check_ns=%lu delegated=%lu compared=%lu declined=%lu traps=%lu "
                 "mismatches=%lu steps=%lu units=%lu code_words=%lu collections=%lu copied_words=%lu "
-                "heap_peak_words=%lu host_ops=%lu outrun=%lu\n",
+                "heap_peak_words=%lu host_ops=%lu outrun=%lu reused=%lu stale=%lu\n",
                 checks.load(), check_ns.load(), delegated.load(), compared.load(), declined.load(), traps.load(),
                 mismatches.load(), steps.load(), units.load(), code_words.load(), collections.load(),
-                copied_words.load(), peak_words.load(), host_ops.load(), outrun.load());
+                copied_words.load(), peak_words.load(), host_ops.load(), outrun.load(),
+                reused.load(), stale.load());
     }
 };
 static Stats stats;

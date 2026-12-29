@@ -438,7 +438,7 @@ std::optional<Val> Compiler::constructor(Block & b, Val v) {
 std::optional<Val> Compiler::split(Block & b, Head const & h, std::vector<Val> const & args, name const & s, unsigned index) {
     Recursor const & r = *h.info->rec;
     if (r.k || args.size() != h.info->arity || failures >= 6) return {};
-    auto info = m.env.find(s);
+    auto const & info = m.fact(s).info;
     if (!info || !info->is_inductive() || length(info->to_inductive_val().get_cnstrs()) != 1) return {};
     Constant_ const & ctor = m.constant(head(info->to_inductive_val().get_cnstrs()));
     if (ctor.kind != Constant_::Ctor || index >= ctor.fields) return {};
@@ -935,7 +935,7 @@ Word Compiler::finish(Block & b) {
     for (auto const & s : b.sites) {
         Word site = std::min(m.sites, 4095u);
         image[s.at + 3] |= s.object ? (site + 1) << 8 : site;
-        m.sites += m.sites < 4096;
+        ++m.sites;
     }
     m.code.insert(m.code.end(), image.begin(), image.end());
     m.blocks.emplace(hash, start);

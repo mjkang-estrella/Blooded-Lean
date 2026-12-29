@@ -59,7 +59,18 @@ subterm at a time.
 - `(x >>> k) &&& m` reads a few bits without building the shifted number.
   Products and powers under `% m` are reduced early. Bounds on the exponents and
   the number of factors keep the exact value below Lean's size limit for numerals.
+  If an operand turns out to be too large for them, the code starts over with the
+  exact numbers.
 - Blocks of code with the same content exist only once.
+
+Proofs that compute tend to use the same definitions, so translations outlive the
+type checker. The next checker takes over an idle machine with its code and
+constants, but without values. Another environment can use the same name for
+something else, for instance `_example.match_1`. Every unit therefore keeps a list
+of the constants that its translation looked at, and a checker uses the unit only
+after it found the same objects in its own environment. A single difference
+discards the machine. Lean checks declarations on many short-lived threads, so idle
+machines are shared by all threads.
 
 ## Evaluation
 
@@ -76,7 +87,9 @@ out. The next operation reads the original digits at their new position, so
 remainder by a power of two become shifts and masks. Remainders by a divisor
 below 2⁶⁰ fold the digits in Blood. Other long products, quotients and powers go
 to GMP through the [bridge](../bridge/machine.inc). Results of 256 digits of 64
-bits or more live in an area that the collector never moves.
+bits or more live in an area that the collector never moves. A small table keeps
+recent operands and results of these slow operations, because a proof often
+computes the same power or greatest common divisor in every step.
 
 Lean caches the normal form of every closed term, and proofs depend on it.
 Without sharing, a naive Fibonacci function takes exponential time. The machine
@@ -99,10 +112,12 @@ A run returns to C++ after at most 65,536 instructions to check for
 cancellation, stack space and heartbeats. The heap is limited to 512 MiB per type
 checker plus the numbers in the separate area. Exceeding a limit declines, and
 the kernel then starts from the original term with the heartbeats it had before.
-A successful run costs one heartbeat per sixteen instructions. Time spent on
-translation, collections and long arithmetic counts against the machine, but
-costs no heartbeats, and neither does anything in shadow mode. A run that would
-exceed the heartbeats left declines.
+A successful run costs one heartbeat per sixteen instructions. Lean charges
+nothing for long arithmetic and may see that the two sides of a cast agree without
+computing them. Time spent on these, on translation and on collections counts
+against the machine, but costs no heartbeats, and neither does anything in shadow
+mode. A run that would exceed the heartbeats left declines. A checker whose runs
+spend too much time on comparisons for casts stops using the machine.
 
 Lean and the machine recognize repeated calls in different ways, and a program can
 take exponential time in one of them only. If a run takes longer than a tenth of
