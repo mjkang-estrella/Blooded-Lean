@@ -388,6 +388,20 @@ priv fn eight(op: u64, mut o: [u64], x: [u64], y: [u64], before: bool) -> bool {
     c7
 }
 
+// Pass a carry through the first words, which invert if they are all idle.
+// Returns their number, a multiple of 16.
+priv fn ripple(mut out: [u64], idle: u64) -> u64 {
+    let i: u64 = 0
+    while out.len() - i >= 16 {
+        let same: u64 = 0
+        for j in 0..16 { same |= out[i + j] ^ idle }
+        if same != 0 { return i }
+        for j in 0..16 { out[i + j] = idle ^ 18446744073709551615 }
+        i += 16
+    }
+    i
+}
+
 // Words where the operands do not overlap, or only with their last words.
 priv fn outskirts(op: u64, mut out: [u64], from: u64, x: [u64], xa: u64, xb: u64, y: [u64], ya: u64, yb: u64, before: u64) -> u64 {
     let end = from + out.len()
@@ -409,6 +423,9 @@ priv fn outskirts(op: u64, mut out: [u64], from: u64, x: [u64], xa: u64, xb: u64
     let carry = before
     let i = if ya > from + 1 { ya - 1 } else { from }
     while i < end && (carry != 0 || i < ya + y.len()) {
+        // Often x is a power of two, and a mask is all that is left of it.
+        if i >= ya + y.len() { i += ripple(mut out[i - from..end - from], if op == ADD { 18446744073709551615 } else { 0 }) }
+        if i == end { break }
         let low = if i >= ya && i - ya < y.len() { y[i - ya] } else { 0 }
         let high = if i + 1 >= ya && i + 1 - ya < y.len() { y[i + 1 - ya] } else { 0 }
         let (v, c) = add_word(op, out[i - from], pair(low, high, yb), carry)
@@ -2174,6 +2191,23 @@ test "linear operations on shifted operands" {
                 if few[0] != 0 { for i in 0..(r - 1) { assert few[i] == out[i] } }
             }
         }
+    }
+}
+
+test "carries pass through long runs" {
+    let x: [u64; 70] = [18446744073709551615; 70]
+    let y: [u64; 1] = [1]
+    let out: [u64; 71] = [5; 71]
+    for at in 0..70 {
+        x[69] = if at < 60 { 18446744073709551615 } else { 1 }
+        // Add 2^(64 at), then take it away again.
+        let r = linear(mut out[0..71], ADD, x[0..70], 0, y[0..1], 2 * 64 * at)
+        assert r == (if at < 60 { 72 } else { 71 })
+        for i in 0..70 { assert out[i] == (if i < at { 18446744073709551615 } else if at < 60 || i < 69 { 0 } else { 2 }) }
+        assert out[70] == (if at < 60 { 1 } else { 0 })
+        let back: [u64; 71] = [5; 71]
+        assert linear(mut back[0..r - 1], SUB, out[0..r - 1], 0, y[0..1], 2 * 64 * at) == 71
+        for i in 0..70 { assert back[i] == x[i] }
     }
 }
 
