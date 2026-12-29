@@ -46,7 +46,9 @@ subterm at a time.
 - `Eq.rec` and the recursors of other propositions with rule K are no-ops if the
   type of the major premise agrees with the type of the only constructor. A
   [conversion test](../bridge/convert.inc) during translation decides most casts,
-  such as those between `Fin (n + 1)` and `Fin (Nat.succ n)`. If it needs the
+  such as those between `Fin (n + 1)` and `Fin (Nat.succ n)`. A cast along an
+  equation between proofs always reduces. Matches on `rfl` contain such casts, and
+  so does the comparison of strings. If the test needs the
   shape of a variable, the code evaluates that variable first. What remains is
   compared at run time: numbers and constructors agree if all their fields do.
   Types and functions never agree there. Everything else declines. Lean may see

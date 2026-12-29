@@ -250,15 +250,16 @@ bool Compiler::returns(Block & b, Recursor const & r, std::vector<Val> const & a
 bool Compiler::reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, Open * open) {
     int env = -1;
     for (unsigned i = 0; i < r.params; ++i) env = extend(env, args[args.size() - 1 - i]);
+    // The first level of a recursor that can return data is its own.
+    levels ls = const_levels(rec);
+    if (length(ls) == length(r.lparams) + 1) ls = without_first(ls);
+    if (length(ls) != length(r.lparams)) return false;
     for (unsigned i = 0; i < r.indices; ++i) {
+        // Two proofs agree if their types do. By typing the types can only
+        // differ in the previous indices.
+        if (r.sorts[i] && is_equivalent(instantiate(*r.sorts[i], r.lparams, ls), mk_level_zero())) continue;
         expr target = r.targets[i];
-        if (has_param_univ(target)) {
-            // The first level of a recursor that can return data is its own.
-            levels ls = const_levels(rec);
-            if (length(ls) == length(r.lparams) + 1) ls = without_first(ls);
-            if (length(ls) != length(r.lparams)) return false;
-            target = instantiate_lparams(target, r.lparams, ls);
-        }
+        if (has_param_univ(target)) target = instantiate_lparams(target, r.lparams, ls);
         Val x = closure(target, env), y = args[args.size() - 1 - (r.major - r.indices + i)];
         if (is_junk(x) || is_junk(y)) return false;
         if (x == y) continue;

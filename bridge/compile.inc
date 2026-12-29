@@ -29,6 +29,7 @@ struct Recursor {
     bool k, nat;
     std::vector<expr> targets; // for rule K: indices of the constructor in terms of the parameters
     names lparams;             // and of these universe parameters
+    std::vector<optional<level>> sorts; // for rule K: universe of the type of each index, if it is plain
     struct Rule { unsigned fields, recursive, minor; expr rhs; };
     std::vector<Rule> rules; // in constructor order, minor = step function index
 };
@@ -273,7 +274,9 @@ struct Compiler {
         if (mentions_open(v.e, 0, v.env, budget)) return v;
         if (budget) return {-1, replace(v.e, [&](expr const & t, unsigned offset) {
             if (get_loose_bvar_range(t) <= offset) return some_expr(t);
-            return is_bvar(t) ? some_expr(lookup(v.env, bvar_idx(t).get_small_value() - offset).e) : none_expr();
+            if (!is_bvar(t)) return none_expr();
+            Val const & w = lookup(v.env, bvar_idx(t).get_small_value() - offset);
+            return some_expr(w.bind >= 0 || w.env >= 0 ? *unknown_type : w.e);
         }), -1};
         std::vector<expr> values;
         unsigned range = get_loose_bvar_range(v.e);
@@ -288,7 +291,8 @@ struct Compiler {
         }
         return {-1, instantiate(v.e, values.size(), values.data()), -1};
     }
-    // Quick answer for terms with a long environment.
+    // Quick answer for terms with a long environment. The types of variables
+    // do not count, no value and no conversion test depends on them.
     bool mentions_open(expr const & e, unsigned offset, int env, unsigned & budget) const {
         if (get_loose_bvar_range(e) <= offset || budget == 0) return false;
         --budget;
@@ -299,6 +303,7 @@ struct Compiler {
         }
         case expr_kind::App: return mentions_open(app_arg(e), offset, env, budget) || mentions_open(app_fn(e), offset, env, budget);
         case expr_kind::Lambda: return mentions_open(binding_body(e), offset + 1, env, budget);
+        case expr_kind::Pi: return mentions_open(binding_domain(e), offset, env, budget) || mentions_open(binding_body(e), offset + 1, env, budget);
         case expr_kind::Let: return mentions_open(let_value(e), offset, env, budget) || mentions_open(let_body(e), offset + 1, env, budget);
         case expr_kind::MData: return mentions_open(mdata_expr(e), offset, env, budget);
         case expr_kind::Proj: return mentions_open(proj_expr(e), offset, env, budget);
@@ -308,7 +313,8 @@ struct Compiler {
     Val bind(Block & b, Val const & v, expr const & body, unsigned index = 0) {
         unsigned budget = 400, n = occurrences(body, index, budget);
         walked += 400 - budget;
-        if (n == 0) return junk();
+        // Function types were not visited. Closed values are kept for them.
+        if (n == 0) return v.bind < 0 && v.env < 0 ? v : junk();
         return delay(b, v, n == 1);
     }
     Val delay(Block & b, Val const & v, bool once) {

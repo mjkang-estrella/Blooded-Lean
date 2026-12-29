@@ -32,7 +32,8 @@ constant. The points that need care are listed here.
 - **Casts.** A recursor with rule K reduces only if the indices of its major
   premise are convertible to those of the constructor. The test during
   translation follows a subset of Lean's conversion rules and treats a forgotten
-  type as different from everything, itself included. The comparison at run time
+  type as different from everything, itself included. Indices that are proofs are
+  not compared, only their types are. The comparison at run time
   requires equal numbers and constructors in all fields. A comparison that
   succeeded is reused only by code that runs after it with the same variables.
 - **Types of proofs.** The machine takes the indices of a cast from the recursor,

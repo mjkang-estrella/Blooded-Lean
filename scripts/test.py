@@ -18,7 +18,7 @@ stock = home / "bin/lean"
 experimental = root / "blooded-lean"
 modes = ("original", "shadow", "blood")
 # Programs that rely on opaque or stuck terms, which the machine leaves to the kernel.
-stuck = {"InvalidStuckCast", "InvalidStuckNatBool", "InvalidStuckOpaque", "InvalidStuckPropext"}
+stuck = {"InvalidCastBinders", "InvalidStuckCast", "InvalidStuckNatBool", "InvalidStuckOpaque", "InvalidStuckPropext"}
 partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque", "QuotCast", "RawRec",
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
                    "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",

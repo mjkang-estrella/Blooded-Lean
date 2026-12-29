@@ -326,6 +326,21 @@ struct Machine {
             r->targets.resize(r->indices);
             r->lparams = c->get_lparams();
             for (unsigned i = r->indices; i-- > 0; t = &app_fn(*t)) r->targets[i] = app_arg(*t);
+            // Often the type of an index is itself a parameter or index.
+            auto induct = env.find(v.get_major_induct());
+            if (!induct || induct->get_lparams() != r->lparams) return nullptr;
+            std::vector<expr const *> context;
+            for (expr const * p = &induct->get_type(); is_pi(*p); p = &binding_body(*p)) {
+                expr const & domain = binding_domain(*p);
+                optional<level> sort;
+                if (is_bvar(domain) && bvar_idx(domain) < nat(context.size())) {
+                    expr const & type = *context[context.size() - 1 - bvar_idx(domain).get_small_value()];
+                    if (is_sort(type)) sort = some_level(sort_level(type));
+                }
+                if (context.size() >= r->params) r->sorts.push_back(sort);
+                context.push_back(&domain);
+            }
+            if (r->sorts.size() != r->indices) return nullptr;
         }
         for (recursor_rule const & rule : v.get_rules()) {
             auto c = env.find(rule.get_cnstr());
