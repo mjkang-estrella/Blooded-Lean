@@ -41,9 +41,11 @@ static std::vector<Val> fixed_arguments(Recursor const & r, std::vector<Val> con
     return fixed;
 }
 
-Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode) {
+Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed) {
     while (true) {
         spend();
+        if (closed && !*closed && args.empty() && v.bind < 0 && v.env < 0 &&
+            (is_app(v.e) || is_constant(v.e) || is_proj(v.e) || is_let(v.e))) *closed = v.e;
         if (v.bind >= 0) {
             Binding const & x = bindings[v.bind];
             if (mode == Mode::Peek) {
@@ -165,13 +167,13 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
 
 void Compiler::tail(Block & b, Val const & v, std::vector<Val> args) {
     size_t from = b.suspensions.size();
-    bool whole = args.empty() && v.bind < 0 && v.env < 0 && is_app(v.e);
-    Head h = expose(b, v, args, Mode::Tail);
+    std::optional<expr> closed;
+    Head h = expose(b, v, args, Mode::Tail, &closed);
     // Closed computations are shared by all executions of this block.
-    if (whole && h.kind != Kind::Literal && h.kind != Kind::Ctor &&
+    if (closed && h.kind != Kind::Literal && h.kind != Kind::Ctor &&
         h.kind != Kind::Lambda) {
         b.emit(Tail);
-        b.emit(global_word(m.global(v.e)));
+        b.emit(global_word(m.global(*closed)));
         b.emit(0);
     } else tail_head(b, h, args);
     close_suspensions(b, from);
@@ -560,7 +562,8 @@ Operand Compiler::strict(Block & b, Val const & v) {
         return r;
     }
     std::vector<Val> args;
-    Head h = expose(b, v, args, Mode::Strict);
+    std::optional<expr> closed;
+    Head h = expose(b, v, args, Mode::Strict, &closed);
     if (h.kind == Kind::Literal || h.kind == Kind::Lambda) {
         Operand o = atom(b, h.val);
         if (o.evaluated || o.cls != Operand::Const) return o;
@@ -571,8 +574,7 @@ Operand Compiler::strict(Block & b, Val const & v) {
         return {Operand::Const, true, global_word(h.info->arity ? g + 1 : g)};
     }
     if (h.kind == Kind::Variable && args.empty()) return strict(b, h.val);
-    if (v.env < 0 && (is_app(v.e) || is_constant(v.e) || is_proj(v.e) || is_let(v.e)))
-        return force(b, {Operand::Const, false, global_word(m.global(v.e))});
+    if (closed) return force(b, {Operand::Const, false, global_word(m.global(*closed))});
     if (h.kind == Kind::Prim)
         return prim(b, h.info->op, args.back(), h.info->op == Succ ? junk() : args[0]);
     hoist(b, h.val);
@@ -656,6 +658,7 @@ Compiler::Term Compiler::leaves(Block & b, Val const & v, unsigned & budget, boo
     Term r{h.info->op, {}, {}};
     r.parts.push_back(leaves(b, args[1], budget, powers && r.op != Pow));
     r.parts.push_back(r.op == Pow ? Term{None, strict(b, args[0]), {}} : leaves(b, args[0], budget, powers));
+    if (v.bind < 0 && v.env < 0) r.exact = Operand{Operand::Const, false, global_word(m.global(v.e))};
     return r;
 }
 
@@ -669,10 +672,15 @@ Operand Compiler::residue(Block & b, Term const & t, Operand const & m) {
         next = b.code.size();
         b.label(0);
     }
-    b.emit(Op); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y);
+    Operand r = local_operand(dst, true);
+    // The machine can refuse. The exact value of a closed term is shared.
+    if (t.op != Add && t.exact) r = force(b, *t.exact);
+    else {
+        b.emit(Op); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y);
+        b.fresh();
+    }
     if (t.op != Add) b.code[next] = b.code.size();
-    b.fresh();
-    return local_operand(dst, true);
+    return r;
 }
 
 bool Compiler::cheap(Block & b, Val const & v, unsigned depth) {
@@ -748,10 +756,12 @@ Operand Compiler::atom(Block & b, Val const & v) {
             return local_operand(dst, true);
         }
     }
-    Head h = expose(b, v, args, Mode::Lazy);
+    std::optional<expr> closed;
+    Head h = expose(b, v, args, Mode::Lazy, &closed);
     if (h.kind == Kind::Variable && args.empty()) return fetch(b, h.val.bind);
     if (h.kind == Kind::Literal && args.empty()) return atom(b, h.val);
     if (h.kind == Kind::Junk) return Operand();
+    if (closed && h.kind != Kind::Lambda && (h.kind != Kind::Ctor || h.info->fields)) return {Operand::Const, false, global_word(m.global(*closed))};
     if (h.kind == Kind::Global && args.empty()) return {Operand::Const, false, global_word(m.global(const_name(h.val.e)))};
     if (h.kind == Kind::Lambda) {
         unsigned n = lambda_depth(h.val.e);

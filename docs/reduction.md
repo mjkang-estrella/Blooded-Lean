@@ -14,6 +14,10 @@ The [patch](../patches/lean-4.33.1.patch) calls the machine in two places.
   `Bool.true` or `Bool.false`. This covers `decide +kernel`.
 - `reduce_nat` meets a closed application of a primitive Nat operation.
 
+A term is closed for this purpose if all its free variables come from `let`. The
+kernel gives them their values, and so does the bridge before translation. The
+certificates of `grind` keep polynomials in such variables.
+
 Any type may occur inside the computation: lists, structures, functions,
 subtypes, mutual and nested inductive types, quotients. The final value must be
 a Nat literal or a constructor without arguments of a type without parameters.

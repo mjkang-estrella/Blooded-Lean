@@ -389,7 +389,8 @@ struct Compiler {
 
     // Reduce the head as far as useful without evaluating at run time.
     // Pending arguments are in reverse order.
-    Head expose(Block & b, Val v, std::vector<Val> & args, Mode mode);
+    // Stores the first closed term that v reduces to in `closed`.
+    Head expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed = nullptr);
     // Conversion, see convert.inc.
     Head view(Block & b, Val v, std::vector<Val> & args);
     Offset offset(Block & b, Val v);
@@ -420,7 +421,7 @@ struct Compiler {
     Operand force(Block & b, Operand const & o);
     Operand prim(Block & b, int op, Val const & x, Val const & y);
     // Sums, products and powers of evaluated numbers.
-    struct Term { int op; Operand value; std::vector<Term> parts; };
+    struct Term { int op; Operand value; std::vector<Term> parts; std::optional<Operand> exact = {}; };
     Term leaves(Block & b, Val const & v, unsigned & budget, bool powers);
     Operand residue(Block & b, Term const & t, Operand const & m);
     Operand atom(Block & b, Val const & v);

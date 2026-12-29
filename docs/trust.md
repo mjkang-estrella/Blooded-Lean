@@ -43,6 +43,9 @@ constant. The points that need care are listed here.
   computes with an opaque proof, such as `And.rec` on a constant, Lean can fail to
   see the conversion and reject a proof that the machine accepts. Shadow mode
   reports such cases. So far they come only from tests written for this purpose.
+- **Let variables.** A free variable is replaced by its value only if the local
+  context has one. The values are kept by name for as long as the type checker
+  state lives, which never uses a name twice.
 - **Projected loops.** A loop computes a single component of a pair only if the
   motive is that pair type at every index.
 - **Unequal results.** Two different literals or constructors are never
