@@ -48,7 +48,9 @@ def run(mode, source, valid, cache=None):
         "WeightedList.lean": (0, 512),
         "InvalidFold.lean": (1, 0), "InvalidList.lean": (0, 1),
     }.get(source.name, (0, 0))
-    for path, count in [("fold", folds), ("eval", evaluations)]:
+    extracts = {"Packed.lean": 7001, "Extract.lean": 7, "InvalidPacked.lean": 1,
+                "GeneratedExtract.lean": 60}.get(source.name, 0)
+    for path, count in [("fold", folds), ("eval", evaluations), ("extract", extracts)]:
         if (stats[path + "_compared"] != (count if mode == "shadow" else 0)
                 or stats[path + "_delegated"] != (count if mode == "blood" else 0)):
             raise RuntimeError(f"{source} {mode}: incorrect {path} routing\n{log}")
@@ -59,7 +61,7 @@ def run(mode, source, valid, cache=None):
             raise RuntimeError(f"list fallback missing\n{log}")
     if source.name == "Folds.lean" and mode != "original" and stats["fold_fallback"] < 2:
         raise RuntimeError(f"fold fallback missing\n{log}")
-    if (expected + stats["eval_delegated"] + stats["fold_delegated"] == 0
+    if (expected + stats["eval_delegated"] + stats["fold_delegated"] + stats["extract_delegated"] == 0
             or stats["traps"] or stats["mismatches"]
             or stats["delegated"] != (expected if mode == "blood" else 0)
             or stats["compared"] != (expected if mode == "shadow" else 0)):
@@ -69,7 +71,7 @@ def run(mode, source, valid, cache=None):
     if source.name == "Generated.lean" and expected < 9 * 24:
         raise RuntimeError(f"missing arithmetic operations\n{log}")
     if mode == "shadow":
-        print(f"{source.name}: {expected} scalar comparisons, {folds} folds, {evaluations} list evaluations")
+        print(f"{source.name}: {expected} scalar comparisons, {folds} folds, {evaluations} list evaluations, {extracts} masked shifts")
 
 
 generated = root / ".build/Generated.lean"
@@ -92,7 +94,14 @@ with folds_file.open("w") as out:
         print(f"def run{k} (n : Nat) := Nat.rec (motive := fun _ => Nat) {seed} "
               f"(fun i s => Nat.mod (Nat.xor (Nat.sub (Nat.mul s {factor}) i) i) {modulus}) n", file=out)
         print(f"example : run{k} {n} = {value} := by decide +kernel", file=out)
-for source in [*sorted((root / "tests").glob("*.lean")), generated, folds_file,
+extract_file = root / ".build/GeneratedExtract.lean"
+with extract_file.open("w") as out:
+    for shift in [0, 1, 31, 63, 64, 65, 127, 128, 129, 1024, 1025, (1 << 32) - 1]:
+        x = rng.getrandbits(1025) | (1 << 1024)
+        for mask in [0, 1, (1 << 63) - 1, 0xAAAA0000FFFF, rng.getrandbits(63)]:
+            print(f"example : Nat.land (Nat.shiftRight {x} {shift}) {mask} = "
+                  f"{(x >> shift) & mask} := by decide +kernel", file=out)
+for source in [*sorted((root / "tests").glob("*.lean")), generated, folds_file, extract_file,
                *sorted((root / "benchmarks").glob("*.lean"))]:
     for mode in modes:
         run(mode, source, not source.name.startswith("Invalid"))

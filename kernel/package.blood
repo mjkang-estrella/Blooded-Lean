@@ -2,5 +2,5 @@ Package {
     name: "blooded"
     version: "0.1.0"
     toolchain: "0.0.26"
-    ffi: Ffi { symbols: ["blooded_nat", "blooded_fold", "blooded_eval"] }
+    ffi: Ffi { symbols: ["blooded_nat", "blooded_fold", "blooded_eval", "blooded_extract"] }
 }

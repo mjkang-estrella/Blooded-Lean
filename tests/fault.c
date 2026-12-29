@@ -15,3 +15,6 @@ uint64_t blooded_fold(const uint64_t *code, size_t len, uint64_t start, uint64_t
 uint64_t blooded_eval(const uint64_t *code, size_t len, uint64_t input) {
     return 91;
 }
+uint64_t blooded_extract(const uint64_t *words, size_t len, uint64_t shift, uint64_t mask) {
+    return 4;
+}

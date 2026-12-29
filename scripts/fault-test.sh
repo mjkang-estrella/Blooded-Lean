@@ -5,7 +5,7 @@ cd "$BUILD"
 # Never link this stub into the production executable.
 leanc -I. -o fault-test lean.o shell.o type_checker.o "$ROOT/tests/fault.c" -Wl,--export-dynamic
 export LEAN_PATH="$LEAN_HOME/lib/lean" BLOODED_PROFILE=1
-for source in Invalid InvalidFold InvalidList; do
+for source in Invalid InvalidFold InvalidList InvalidPacked; do
     unset INJECT_TRAP
     for mode in shadow blood; do
         if [[ $mode == blood ]]; then export INJECT_TRAP=1; fi
@@ -20,4 +20,4 @@ for source in Invalid InvalidFold InvalidList; do
     grep -q 'mismatches=1' "fault-$source-shadow.log"
     grep -Eq 'traps=[1-9][0-9]* mismatches=0' "fault-$source-blood.log"
 done
-echo "Scalar, fold and list fault injection preserved rejection."
+echo "Scalar, fold, list and masked shift fault injection preserved rejection."

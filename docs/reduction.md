@@ -59,3 +59,21 @@ for small operations. The benchmark runner strips both flags.
 The two bytecode formats share opcode numbering but use different stack
 order and bounds. The two C entry points are not interchangeable. See
 [trust limitations](trust.md) before using the experimental kernel.
+
+## Masked shifts
+
+On a closed `Nat.land (Nat.shiftRight x k) m` the kernel still reduces the
+three operands. When `x` is large, `k` fits in an unsigned 32-bit count and
+`m` is an immediate, [Blood](../kernel/packed.blood) extracts the selected
+bits from at most two words. This avoids building a large shifted Nat and
+keeping it alive in the normalization cache. Only the exact kernel primitives
+match. A decline uses the ordinary reduction, as does shadow mode after
+comparison. The result must be a subset of the mask.
+
+The [bridge](../bridge/packed.inc) copies digits in least-significant-word
+order using GMP export. Each check owns up to 32 entries with at most 512 KiB
+of digits per entry and 2 MiB in total. The cache keeps owning Nat references
+and uses pointer identity. No references survive the check. In the initial
+[isolated comparison](../benchmarks/results/2026-12-29-packed-extract.jsonl),
+the Packed example saved about 80 MiB of median peak RSS. The wall-time
+improvement was smaller and inconsistent across pairs.

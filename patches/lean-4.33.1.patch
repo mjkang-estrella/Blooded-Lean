@@ -108,15 +108,18 @@
      nat base = get_nat_val(arg1);
      nat exp  = get_nat_val(arg2);
      size_t k = get_count_arg(env(), exp, "Nat.pow");
-@@ -700,6 +712,7 @@
+@@ -699,7 +711,10 @@
+     return f(v1.raw(), v2.raw()) ? some_expr(mk_bool_true()) : some_expr(mk_bool_false());
  }
  
++#include "packed.inc"
++
  optional<expr> type_checker::reduce_nat(expr const & e) {
 +    blooded::Scope measure(blooded::natural);
      unsigned nargs = get_app_num_args(e);
      if (nargs == 1) {
          expr const & f = app_fn(e);
-@@ -714,26 +727,40 @@
+@@ -714,26 +729,58 @@
      } else if (nargs == 2) {
          expr const & f = app_fn(app_fn(e));
          if (!is_constant(f)) return none_expr();
@@ -137,7 +140,23 @@
 -        if (f == *g_nat_land) return reduce_bin_nat_op(nat_land, e);
 -        if (f == *g_nat_lor)  return reduce_bin_nat_op(nat_lor, e);
 -        if (f == *g_nat_xor)  return reduce_bin_nat_op(nat_lxor, e);
-+        if (f == *g_nat_land) return reduce_bin_nat_op(blooded::operation<9>(nat_land), e);
++        if (f == *g_nat_land) {
++            optional<expr> r;
++            if (blooded::mode != blooded::Mode::original) r = packed::run(*this, e);
++            if (r && blooded::mode == blooded::Mode::blood) {
++                blooded::count(packed::stats.delegated);
++                return r;
++            }
++            auto trusted = reduce_bin_nat_op(blooded::operation<9>(nat_land), e);
++            if (r) {
++                blooded::count(packed::stats.compared);
++                if (!trusted || *trusted != *r) {
++                    blooded::count(blooded::stats.mismatches);
++                    std::fprintf(stderr, "blooded mismatch in masked shift\n");
++                }
++            }
++            return trusted;
++        }
 +        if (f == *g_nat_lor)  return reduce_bin_nat_op(blooded::operation<10>(nat_lor), e);
 +        if (f == *g_nat_xor)  return reduce_bin_nat_op(blooded::operation<11>(nat_lxor), e);
          if (f == *g_nat_shiftLeft) return reduce_shiftLeft(e);
@@ -154,6 +173,8 @@
 +    blooded::CheckTimer timer;
 +    blooded::Window window{this};
 +    flet<blooded::Window *> activate(blooded::window, &window);
++    packed::Tables tables{this};
++    flet<packed::Tables *> bind_tables(packed::current, &tables);
 +    specialize::Cache cache{this};
 +    flet<specialize::Cache *> install(specialize::current, &cache);
 +    flet<names const *> updt(m_lparams, &lps);
@@ -166,7 +187,7 @@
      // Do not cache easy cases
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort: case expr_kind::MVar: case expr_kind::Pi:
-@@ -752,12 +779,29 @@
+@@ -752,12 +799,29 @@
      }
  
      // check cache
@@ -199,7 +220,7 @@
          expr t1 = whnf_core(t);
          if (auto v = reduce_native(env(), t1)) {
              m_st->m_whnf.insert(mk_pair(e, *v));
-@@ -1323,6 +1367,9 @@
+@@ -1323,6 +1387,9 @@
      mark_persistent(g_bool_true->raw());
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
@@ -209,7 +230,7 @@
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
      g_nat_succ     = new_persistent_expr_const({"Nat", "succ"});
      g_nat_add      = new_persistent_expr_const({"Nat", "add"});
-@@ -1351,6 +1398,8 @@
+@@ -1351,6 +1418,8 @@
      delete g_eager_reduce;
      delete g_dont_care;
      delete g_nat_succ;
