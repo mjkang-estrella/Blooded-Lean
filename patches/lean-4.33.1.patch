@@ -124,7 +124,7 @@
 +    blooded::Scope measure(blooded::natural);
      unsigned nargs = get_app_num_args(e);
 +    if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag && machine::arithmetic(e, nargs))
-+        if (auto r = machine::evaluate(env(), m_st, e, [&] { return whnf(e); })) return r;
++        if (auto r = machine::evaluate(env(), m_lctx, m_st, e, [&] { return whnf(e); })) return r;
      if (nargs == 1) {
          expr const & f = app_fn(e);
          if (f == *g_nat_succ) {
@@ -172,7 +172,7 @@
 +        bool swap = machine::is_atom(t);
 +        if ((swap || machine::is_atom(s)) && machine::is_computation(swap ? s : t)) {
 +            expr const & e = swap ? s : t;
-+            if (auto v = machine::evaluate(env(), m_st, e, [&] { return whnf(e); }))
++            if (auto v = machine::evaluate(env(), m_lctx, m_st, e, [&] { return whnf(e); }))
 +                return machine::same_atom(*v, swap ? t : s);
 +        }
 +    }

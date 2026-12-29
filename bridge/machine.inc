@@ -976,17 +976,65 @@ struct Machine {
 
 #include "translate.inc"
 
-// Machines are keyed by the type checker state that owns the caches, and die
-// with it, so an address can never refer to a stale environment.
-static thread_local std::vector<std::pair<void *, std::unique_ptr<Machine>>> machines;
+// What belongs to one type checker state, which owns the caches. It dies with
+// that state, so an address can never refer to a stale environment.
+struct Session {
+    void * key;
+    std::unique_ptr<Machine> machine;
+    // The closed values of let variables, or none if a value depends on a
+    // variable without one. The names are unique in the state.
+    std::unordered_map<name, optional<expr>, NameHash> values;
 
-static void release(void * key) {
-    for (size_t i = machines.size(); i-- > 0;)
-        if (machines[i].first == key) machines.erase(machines.begin() + i);
+    // Collect the variables of e that were not seen before. False if e depends
+    // on a variable without a value.
+    bool scan(expr const & e, std::vector<expr> & fresh) const {
+        bool open = false;
+        for_each(e, [&](expr const & t) {
+            if (open || !has_fvar(t)) return false;
+            if (!is_fvar(t)) return true;
+            auto it = values.find(fvar_name(t));
+            if (it == values.end()) fresh.push_back(t); else if (!it->second) open = true;
+            return false;
+        });
+        return !open;
+    }
+    expr substitute(expr const & e) const {
+        return replace(e, [&](expr const & t) -> optional<expr> {
+            if (!has_fvar(t)) return some_expr(t);
+            return is_fvar(t) ? values.find(fvar_name(t))->second : none_expr();
+        });
+    }
+    // Replace let variables by their values, as Lean does when it reduces e.
+    // Certificates often keep their data in such variables.
+    optional<expr> close(local_ctx const & lctx, expr const & e) {
+        if (!has_fvar(e)) return some_expr(e);
+        std::vector<expr> todo;
+        if (!scan(e, todo)) return none_expr();
+        while (!todo.empty()) {
+            expr x = todo.back();
+            size_t n = todo.size();
+            if (!values.count(fvar_name(x))) {
+                optional<expr> v;
+                if (auto d = lctx.find_local_decl(x)) v = d->get_value();
+                if (v && !scan(*v, todo)) { v = none_expr(); todo.resize(n, x); }
+                if (todo.size() > n) continue; // first the variables of the value
+                values.emplace(fvar_name(x), v ? some_expr(substitute(*v)) : v);
+            }
+            todo.pop_back();
+        }
+        return scan(e, todo) ? some_expr(substitute(e)) : none_expr();
+    }
+};
+static thread_local std::vector<Session> sessions;
+
+static Session & session(void * key) {
+    for (Session & s : sessions) if (s.key == key) return s;
+    sessions.push_back({key, nullptr, {}});
+    return sessions.back();
 }
-
-static bool closed(expr const & e) {
-    return !has_loose_bvars(e) && !has_fvar(e) && !has_mvar(e);
+static void release(void * key) {
+    for (size_t i = sessions.size(); i-- > 0;)
+        if (sessions[i].key == key) sessions.erase(sessions.begin() + i);
 }
 
 static bool is_atom(expr const & e) {
@@ -1002,24 +1050,24 @@ static bool is_computation(expr const & e) {
     return (is_constant(e) || is_proj(e) || is_let(e)) && !is_atom(e);
 }
 static bool arithmetic(expr const & e, unsigned nargs) {
-    if (nargs < 1 || nargs > 2 || !closed(e)) return false;
+    if (nargs < 1 || nargs > 2) return false;
     expr const & f = get_app_fn(e);
     if (!is_constant(f) || !is_nil(const_levels(f)) || nat_op(const_name(f)) == None) return false;
     return is_computation(app_arg(e)) || (nargs == 2 && is_computation(app_arg(app_fn(e))));
 }
 
-// Evaluate a closed term of type Nat or Bool. In shadow mode this only reports
-// disagreements with the original computation, and the caller goes on as usual.
+// Evaluate a term of type Nat or Bool that has a closed value. In shadow mode
+// this only reports disagreements with the original computation, and the caller
+// goes on as usual.
 template<typename F>
-static optional<expr> evaluate(environment const & env, void * key, expr const & e, F const & original) {
-    if (disabled || blooded::mode == blooded::Mode::original || !closed(e)) return none_expr();
-    Machine * m = nullptr;
-    for (auto & entry : machines) if (entry.first == key) m = entry.second.get();
-    if (!m) {
-        machines.emplace_back(key, std::unique_ptr<Machine>(new Machine(env)));
-        m = machines.back().second.get();
-    }
-    auto r = m->run(e);
+static optional<expr> evaluate(environment const & env, local_ctx const & lctx, void * key, expr const & t, F const & original) {
+    if (disabled || blooded::mode == blooded::Mode::original || has_loose_bvars(t) || has_mvar(t)) return none_expr();
+    Session & s = session(key);
+    optional<expr> closed = s.close(lctx, t);
+    if (!closed) return closed;
+    expr const & e = *closed;
+    if (!s.machine) s.machine.reset(new Machine(env));
+    auto r = s.machine->run(e);
     if (!r) return r;
     if (blooded::mode == blooded::Mode::blood) {
         count(stats.delegated, 1);
