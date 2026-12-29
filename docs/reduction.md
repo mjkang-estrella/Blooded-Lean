@@ -85,8 +85,9 @@ one pass and with vector instructions. A long result of a shift is not written
 out. The next operation reads the original digits at their new position, so
 `(x >>> k) ||| y` costs one pass instead of two. Multiplication, division and
 remainder by a power of two become shifts and masks. Remainders by a divisor
-below 2⁶⁰ fold the digits in Blood. Other long products, quotients and powers go
-to GMP through the [bridge](../bridge/machine.inc). Results of 256 digits of 64
+below 2⁶⁰ fold the digits in Blood, four lanes at a time for long numbers. Short
+products and quotients by one word also stay in Blood. Others and powers go to GMP
+through the [bridge](../bridge/machine.inc). Results of 256 digits of 64
 bits or more live in an area that the collector never moves. A small table keeps
 recent operands and results of these slow operations, because a proof often
 computes the same power or greatest common divisor in every step.

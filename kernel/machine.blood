@@ -84,6 +84,7 @@ priv const PROOF: u64 = 2
 priv const ERASED: u64 = 10
 priv const NAT_LIMIT: u64 = 9223372036854775808
 priv const SHORT: u64 = 1152921504606846976
+priv const LANES: u64 = 72057594037927936
 priv const MEMO_SITES: u64 = 4096
 priv const MEMO_TABLE: u64 = 12288
 priv const MEMO_SHORT: u64 = 128
@@ -529,6 +530,59 @@ priv fn normalize(mut heap: [u64], at: u64, n: u64) -> u64 {
     at << 3
 }
 
+// out = a * b. It has as many words as both together.
+priv fn multiply(mut out: [u64], a: [u64], b: [u64]) {
+    if a.len() < b.len() { return multiply(mut out, b, a) }
+    let n = a.len()
+    for i in 0..out.len() { out[i] = 0 }
+    for j in 0..b.len() {
+        out[j + n] = add_product(mut out[j..j + n], a, b[j])
+    }
+}
+
+// out += a * f. Returns the carry.
+priv fn add_product(mut out: [u64], a0: [u64], f: u64) -> u64 {
+    let n = out.len()
+    let a = a0[0..n]
+    let carry: u64 = 0
+    for i in 0..n {
+        let w = std.u64.mul_wide(a[i], f)
+        let (l, c) = std.u64.add_carry(w.lo, carry, 0)
+        let (t, d) = std.u64.add_carry(l, out[i], 0)
+        out[i] = t
+        carry = w.hi + c + d
+    }
+    carry
+}
+
+// out = a / d for d > 0. Returns the remainder.
+@overflow(wrap)
+priv fn divide(mut out: [u64], a0: [u64], d: u64) -> u64 {
+    let n = out.len()
+    let a = a0[0..n]
+    let r: u64 = 0
+    let i = n
+    if n < 3 {
+        while i > 0 {
+            i -= 1
+            let (q, rest) = std.u64.div_rem_wide(std.u64.Wide { hi: r, lo: a[i] }, d) catch { _ => return 0 }
+            out[i] = q
+            r = rest
+        }
+        return r
+    }
+    let zeros = std.u64.leading_zeros(d)
+    let e = d << zeros
+    let v = inverse(e)
+    while i > 0 {
+        i -= 1
+        let (q, rest) = quotient((r << zeros) | ((a[i] >> 1) >> (63 - zeros)), a[i] << zeros, e, v)
+        out[i] = q
+        r = rest >> zeros
+    }
+    r
+}
+
 // Words that an operation needs on the heap, 0 if the bridge must do it.
 priv fn large_size(code: [u64], heap: [u64], op: u64, x: u64, y: u64) -> u64 {
     let n = limbs(code, heap, x)
@@ -542,7 +596,7 @@ priv fn large_size(code: [u64], heap: [u64], op: u64, x: u64, y: u64) -> u64 {
         if (y & 1) == 0 || (y >> 7) > SCRATCH { return 0 }
         need = n + (y >> 7) + 1
     } else if op == SHR { need = if (y & 1) == 0 || (y >> 7) >= n { 1 } else { n - (y >> 7) } }
-    else if op == 2 { return if n * m <= 64 { n + m + 1 } else { 0 } }
+    else if op == 2 { return if n * m <= 256 && n + m <= SCRATCH { n + m + 1 } else { 0 } }
     else if op == 6 || op == 7 { return if m == 1 && y != 1 && n <= 64 { n + 1 } else { 0 } }
     if need == 0 || need > SCRATCH { 0 } else { need + 1 }
 }
@@ -552,36 +606,25 @@ priv fn large_size(code: [u64], heap: [u64], op: u64, x: u64, y: u64) -> u64 {
 priv fn large(code: [u64], mut heap: [u64], big: [u64], mut scratch: [u64], op: u64, x: u64, y: u64, at: u64) -> u64 {
     let n = limbs(code, heap, x)
     let m = limbs(code, heap, y)
-    if op == 2 {
-        for i in 0..(n + m) { heap[at + 1 + i] = 0 }
-        for i in 0..n {
-            let a = limb(code, heap, big, x, i)
-            let carry: u64 = 0
-            for j in 0..m {
-                let w = std.u64.mul_wide(a, limb(code, heap, big, y, j))
-                let (s, c) = std.u64.add_carry(w.lo, heap[at + 1 + i + j], 0)
-                let (t, d) = std.u64.add_carry(s, carry, 0)
-                heap[at + 1 + i + j] = t
-                carry = w.hi + c + d
+    if op == 2 || op == 6 || op == 7 {
+        if (op == 2 && n + m > SCRATCH) || (op != 2 && n > SCRATCH) { return 0 }
+        let own: [u64; 2] = [x >> 1, y >> 1]
+        let a = words(code, heap, big, own[0..1], x)
+        let b = words(code, heap, big, own[1..2], y)
+        let k = n
+        if op == 2 {
+            k = n + m
+            multiply(mut scratch[0..k], a, b)
+        } else {
+            if m != 1 { return 0 }
+            let r = divide(mut scratch[0..n], a, b[0])
+            if op == 7 {
+                scratch[0] = r
+                k = 1
             }
-            heap[at + 1 + i + m] = carry
         }
-        return normalize(mut heap, at, n + m)
-    }
-    if op == 6 || op == 7 {
-        let d = limb(code, heap, big, y, 0)
-        if d == 0 { return 0 }
-        let rem: u64 = 0
-        let i = n
-        while i > 0 {
-            i -= 1
-            let (q, r) = std.u64.div_rem_wide(std.u64.Wide { hi: rem, lo: limb(code, heap, big, x, i) }, d) catch { _ => return 0 }
-            if op == 6 { heap[at + 1 + i] = q }
-            rem = r
-        }
-        if op == 6 { return normalize(mut heap, at, n) }
-        heap[at + 1] = rem
-        return normalize(mut heap, at, 1)
+        for i in 0..k { heap[at + 1 + i] = scratch[i] }
+        return normalize(mut heap, at, k)
     }
     let need = large_size(code, heap, op, x, y)
     if need == 0 { return 0 }
@@ -684,65 +727,162 @@ priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
     r
 }
 
-// Remainder of a long number by d < 2^60. Folds eight words at a time into a
-// two word value that stays congruent, so only the end needs a division.
+// Division of (hi, lo) by a divisor with its top bit set, for hi < d. The
+// inverse is the quotient of 2^128 - 1 by d, less 2^64.
+priv fn inverse(d: u64) -> u64 {
+    let (q, _) = std.u64.div_rem_wide(std.u64.Wide { hi: 18446744073709551615 - d, lo: 18446744073709551615 }, d) catch { _ => return 0 }
+    q
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quotient(hi: u64, lo: u64, d: u64, v: u64) -> (u64, u64) {
+    let w = std.u64.mul_wide(v, hi)
+    let (q0, carry) = std.u64.add_carry(w.lo, lo, 0)
+    let q = w.hi + hi + carry + 1
+    let r = lo - q * d
+    let (q1, r1) = if r > q0 { (q - 1, r + d) } else { (q, r) }
+    if r1 >= d { (q1 + 1, r1 - d) } else { (q1, r1) }
+}
+
+// (r, w) modulo d for r < d < 2^63, where d has `zeros` leading zeros.
+@inline(always)
+@overflow(wrap)
+priv fn step(r: u64, w: u64, d: u64, v: u64, zeros: u64) -> u64 {
+    let (_, rest) = quotient((r << zeros) | (w >> (64 - zeros)), w << zeros, d << zeros, v)
+    rest >> zeros
+}
+
+// a * b modulo d for a < d.
+@inline(always)
+priv fn product(a: u64, b: u64, d: u64, v: u64, zeros: u64) -> u64 {
+    let w = std.u64.mul_wide(a, b)
+    step(w.hi, w.lo, d, v, zeros)
+}
+
+// a * x + b * y + c * z + w, where the factors a, b and c are below 2^60.
+@inline(always)
+priv fn sum(a: u64, x: u64, b: u64, y: u64, c: u64, z: u64, w: u64) -> std.u64.Wide {
+    let p = std.u64.mul_wide(a, x)
+    let q = std.u64.mul_wide(b, y)
+    let r = std.u64.mul_wide(c, z)
+    let (l1, c1) = std.u64.add_carry(p.lo, w, 0)
+    let (h1, _) = std.u64.add_carry(p.hi, 0, c1)
+    let (l2, c2) = std.u64.add_carry(q.lo, r.lo, 0)
+    let (h2, _) = std.u64.add_carry(q.hi, r.hi, c2)
+    let (l3, c3) = std.u64.add_carry(l1, l2, 0)
+    let (h3, _) = std.u64.add_carry(h1, h2, c3)
+    std.u64.Wide { hi: h3, lo: l3 }
+}
+
+// Remainder of a long number by d < 2^60. All but the shortest numbers shrink
+// first to two words with the same remainder.
+@overflow(wrap)
 priv fn fold_words(x: [u64], d: u64) -> u64 {
-    let lo: u64 = 0
-    let hi: u64 = 0
+    if d == 1 { return 0 }
+    let zeros = std.u64.leading_zeros(d)
+    let v = inverse(d << zeros)
     let i = x.len()
-    while i > 0 && ((i & 7) != 0 || x.len() < 16) {
-        i -= 1
-        let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: lo, lo: x[i] }, d) catch { _ => return 0 }
-        lo = r
+    let r: u64 = 0
+    if i >= 6 {
+        // 2^64, 2^128 and 2^192
+        let b1 = step(1, 0, d, v, zeros)
+        let b2 = step(b1, 0, d, v, zeros)
+        let b3 = step(b2, 0, d, v, zeros)
+        let top = std.u64.Wide { hi: x[i - 1], lo: x[i - 2] }
+        i -= 2
+        let end: u64 = if i < 96 || d >= LANES { 0 } else { i - (i & 15) }
+        while i >= end + 2 {
+            i -= 2
+            top = sum(b1, x[i + 1], b2, top.lo, b3, top.hi, x[i])
+        }
+        if i > end {
+            i -= 1
+            top = sum(b1, top.lo, b2, top.hi, 0, 0, x[i])
+        }
+        r = step(step(0, top.hi, d, v, zeros), top.lo, d, v, zeros)
+        if i >= 16 { return fold_lanes(x[0..i], r, d, v, zeros) }
     }
-    if i == 0 { return lo }
-    // Powers of 2^64.
-    let b1 = (18446744073709551615 % d + 1) % d
-    let b2 = mul_mod(b1, b1, d)
-    let b3 = mul_mod(b2, b1, d)
-    let b4 = mul_mod(b2, b2, d)
-    let b5 = mul_mod(b4, b1, d)
-    let b6 = mul_mod(b4, b2, d)
-    let b7 = mul_mod(b4, b3, d)
-    let b8 = mul_mod(b4, b4, d)
-    let b9 = mul_mod(b8, b1, d)
     while i > 0 {
-        i -= 8
-        let part = x[i..i + 8]
-        let p1 = std.u64.mul_wide(part[1], b1)
-        let p2 = std.u64.mul_wide(part[2], b2)
-        let p3 = std.u64.mul_wide(part[3], b3)
-        let p4 = std.u64.mul_wide(part[4], b4)
-        let p5 = std.u64.mul_wide(part[5], b5)
-        let p6 = std.u64.mul_wide(part[6], b6)
-        let p7 = std.u64.mul_wide(part[7], b7)
-        let s = std.u64.mul_wide(lo, b8)
-        let t = std.u64.mul_wide(hi, b9)
-        // The words of x do not depend on the previous round. Add them first.
-        // The sum is below 9 * 2^64 * d + 2^64, so the last carries are zero.
-        let (l1, c1) = std.u64.add_carry(p1.lo, part[0], 0)
-        let (h1, _) = std.u64.add_carry(p1.hi, 0, c1)
-        let (l2, c2) = std.u64.add_carry(l1, p2.lo, 0)
-        let (h2, _) = std.u64.add_carry(h1, p2.hi, c2)
-        let (l3, c3) = std.u64.add_carry(l2, p3.lo, 0)
-        let (h3, _) = std.u64.add_carry(h2, p3.hi, c3)
-        let (l4, c4) = std.u64.add_carry(l3, p4.lo, 0)
-        let (h4, _) = std.u64.add_carry(h3, p4.hi, c4)
-        let (l5, c5) = std.u64.add_carry(l4, p5.lo, 0)
-        let (h5, _) = std.u64.add_carry(h4, p5.hi, c5)
-        let (l6, c6) = std.u64.add_carry(l5, p6.lo, 0)
-        let (h6, _) = std.u64.add_carry(h5, p6.hi, c6)
-        let (l7, c7) = std.u64.add_carry(l6, p7.lo, 0)
-        let (h7, _) = std.u64.add_carry(h6, p7.hi, c7)
-        let (l8, c8) = std.u64.add_carry(s.lo, t.lo, 0)
-        let (h8, _) = std.u64.add_carry(s.hi, t.hi, c8)
-        let (l9, c9) = std.u64.add_carry(l7, l8, 0)
-        let (h9, _) = std.u64.add_carry(h7, h8, c9)
-        lo = l9
-        hi = h9
+        i -= 1
+        r = step(r, x[i], d, v, zeros)
     }
-    let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: hi % d, lo: lo }, d) catch { _ => return 0 }
     r
+}
+
+// The same for d < 2^56 and r above the words of x. Each of four lanes folds
+// every fourth word by itself, sixteen words at a time. A lane stands for
+// low + 2^28 * high.
+@overflow(wrap)
+priv fn fold_lanes(x: [u64], r: u64, d: u64, v: u64, zeros: u64) -> u64 {
+    // 2^(256 k) and 2^(256 k + 32) for the words of a round, and at the end the
+    // same for the halves of the last sums.
+    let c: [u64; 12] = [0; 12]
+    let word = product(4294967296 % d, 4294967296, d, v, zeros)
+    let two = product(word, word, d, v, zeros)
+    let four = product(two, two, d, v, zeros)
+    c[2] = four
+    for k in 2..5 { c[2 * k] = product(c[2 * k - 2], four, d, v, zeros) }
+    c[10] = product(c[8], 268435456, d, v, zeros)
+    c[1] = 4294967296 % d
+    for k in 1..6 { c[2 * k + 1] = product(c[2 * k], 4294967296, d, v, zeros) }
+    let half: u64 = 268435455 // tells the compiler that short multiplications suffice
+    let a1 = std.simd.u64x4.splat(c[1] & half)
+    let b1 = std.simd.u64x4.splat((c[1] >> 28) & half)
+    let a2 = std.simd.u64x4.splat(c[2] & half)
+    let b2 = std.simd.u64x4.splat((c[2] >> 28) & half)
+    let a3 = std.simd.u64x4.splat(c[3] & half)
+    let b3 = std.simd.u64x4.splat((c[3] >> 28) & half)
+    let a4 = std.simd.u64x4.splat(c[4] & half)
+    let b4 = std.simd.u64x4.splat((c[4] >> 28) & half)
+    let a5 = std.simd.u64x4.splat(c[5] & half)
+    let b5 = std.simd.u64x4.splat((c[5] >> 28) & half)
+    let a6 = std.simd.u64x4.splat(c[6] & half)
+    let b6 = std.simd.u64x4.splat((c[6] >> 28) & half)
+    let a7 = std.simd.u64x4.splat(c[7] & half)
+    let b7 = std.simd.u64x4.splat((c[7] >> 28) & half)
+    let a8 = std.simd.u64x4.splat(c[8] & half)
+    let b8 = std.simd.u64x4.splat((c[8] >> 28) & half)
+    let a9 = std.simd.u64x4.splat(c[9] & half)
+    let b9 = std.simd.u64x4.splat((c[9] >> 28) & half)
+    let a10 = std.simd.u64x4.splat(c[10] & half)
+    let b10 = std.simd.u64x4.splat((c[10] >> 28) & half)
+    let a11 = std.simd.u64x4.splat(c[11] & half)
+    let b11 = std.simd.u64x4.splat((c[11] >> 28) & half)
+    let m = std.simd.u64x4.splat(4294967295)
+    let s = std.simd.u64x4.splat(32)
+    let low = std.simd.u64x4.from_array([r, 0, 0, 0])
+    let high = std.simd.u64x4.splat(0)
+    let i = x.len()
+    while i >= 16 {
+        i -= 16
+        let part = x[i..i + 16]
+        let x0 = std.simd.u64x4.load_slice(part, 0)
+        let x1 = std.simd.u64x4.load_slice(part, 4)
+        let x2 = std.simd.u64x4.load_slice(part, 8)
+        let x3 = std.simd.u64x4.load_slice(part, 12)
+        let y0 = x0 >> s
+        let y1 = x1 >> s
+        let y2 = x2 >> s
+        let y3 = x3 >> s
+        let l0 = low & m
+        let l1 = low >> s
+        let h0 = high & m
+        let h1 = high >> s
+        // At most twelve products below 2^60 each.
+        let p = ((x0 & m) + y0 * a1) + ((x1 & m) * a2 + y1 * a3) + ((x2 & m) * a4 + y2 * a5) + ((x3 & m) * a6 + y3 * a7)
+        let q = y0 * b1 + ((x1 & m) * b2 + y1 * b3) + ((x2 & m) * b4 + y2 * b5) + ((x3 & m) * b6 + y3 * b7)
+        low = p + ((l0 * a8 + l1 * a9) + (h0 * a10 + h1 * a11))
+        high = q + ((l0 * b8 + l1 * b9) + (h0 * b10 + h1 * b11))
+    }
+    let ls = std.simd.u64x4.to_array(low)
+    let hs = std.simd.u64x4.to_array(high)
+    let t: u64 = 0
+    for k in 0..4 {
+        t = product(t, 1, d, v, zeros)
+        t = product(word, t, d, v, zeros) + product(1 % d, ls[3 - k], d, v, zeros) + product(268435456 % d, hs[3 - k], d, v, zeros)
+    }
+    t % d
 }
 
 priv fn remainder(code: [u64], heap: [u64], big: [u64], x: u64, d: u64) -> u64 {
@@ -767,14 +907,14 @@ priv fn short(code: [u64], heap: [u64], big: [u64], mut st: [u64], op: u64, x: u
         // equal distances. One pass finds the remainder for a product of them.
         if st[16] != long || st[17] % d != 0 {
             let step: u64 = if st[16] == long && d > st[19] { d - st[19] } else { 1 }
-            let product = d
+            let all = d
             let next = d + step
-            while next < SHORT && product < SHORT / next {
-                product *= next
+            while next < SHORT && all < LANES / next {
+                all *= next
                 next += step
             }
-            st[18] = remainder(code, heap, big, long, product)
-            st[17] = product
+            st[18] = remainder(code, heap, big, long, all)
+            st[17] = all
             st[16] = long
         }
         st[19] = d
@@ -2270,17 +2410,17 @@ test "shifted numbers read like their values" {
 }
 
 test "long remainders" {
-    let x: [u64; 35] = [0; 35]
+    let x: [u64; 131] = [0; 131]
     let seed: u64 = 88172645463325252
-    for i in 0..35 {
+    for i in 0..131 {
         seed = seed ^ (seed << 13)
         seed = seed ^ (seed >> 7)
         seed = seed ^ (seed << 17)
         x[i] = seed
     }
-    let divisors: [u64; 6] = [1, 2, 3, 4294967297, 1099511627791, 1152921504606846975]
-    for k in 0..=35 {
-        for j in 0..6 {
+    let divisors: [u64; 8] = [1, 2, 3, 4294967297, 1099511627791, 72057594037927935, 72057594037927936, 1152921504606846975]
+    for k in 0..=131 {
+        for j in 0..8 {
             let d = divisors[j]
             let r: u64 = 0
             let i = k
@@ -2292,9 +2432,50 @@ test "long remainders" {
             assert fold_words(x[0..k], d) == r
         }
     }
-    let top: [u64; 32] = [18446744073709551615; 32]
-    // 2^2048 - 1 modulo 2^60 - 1, where 2^60 = 1
+    let top: [u64; 128] = [18446744073709551615; 128]
+    // 2^2048 - 1 modulo 2^60 - 1, where 2^60 = 1, and 2^8192 - 1 modulo 2^56 - 1
     assert fold_words(top[0..32], 1152921504606846975) == 255
+    assert fold_words(top[0..128], 72057594037927935) == 65535
+}
+
+test "short products and quotients" {
+    let a: [u64; 40] = [0; 40]
+    let seed: u64 = 88172645463325252
+    let factors: [u64; 7] = [1, 3, 4294967296, 1152921504606846977, 9223372036854775808, 9223372036854775809, 18446744073709551615]
+    for n in 1..=40 {
+        for i in 0..n {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            a[i] = if (seed & 7) == 0 { 18446744073709551615 } else if (seed & 7) == 1 { 0 } else { seed }
+        }
+        for k in 0..7 {
+            // (a * f + 0) / f = a, and a = (a / f) * f + r
+            let f = factors[k]
+            let product: [u64; 42] = [0; 42]
+            let q: [u64; 42] = [0; 42]
+            let back: [u64; 42] = [0; 42]
+            multiply(mut product[0..n + 1], a[0..n], factors[k..k + 1])
+            assert divide(mut q[0..n + 1], product[0..n + 1], f) == 0
+            for i in 0..n { assert q[i] == a[i] }
+            assert q[n] == 0
+            let r = divide(mut q[0..n], a[0..n], f)
+            assert r < f
+            multiply(mut back[0..n + 1], factors[k..k + 1], q[0..n])
+            let carry = r
+            for i in 0..n {
+                let (v, c) = std.u64.add_carry(back[i], carry, 0)
+                assert v == a[i]
+                carry = c
+            }
+            assert back[n] == 0 && carry == 0
+        }
+        // Remainders of a product with all lengths, modulo 2^60 - 93.
+        let whole: [u64; 80] = [0; 80]
+        let d: u64 = 1152921504606846883
+        multiply(mut whole[0..n + n / 2], a[0..n], a[0..n / 2])
+        assert fold_words(whole[0..n + n / 2], d) == mul_mod(fold_words(a[0..n], d), fold_words(a[0..n / 2], d), d)
+    }
 }
 
 test "divisors in sequence" {
