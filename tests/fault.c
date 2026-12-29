@@ -24,3 +24,8 @@ uint64_t blooded_collect(const uint64_t *code, size_t code_len, uint64_t *glob, 
                          const uint64_t *big, size_t big_len) {
     return 0;
 }
+uint64_t blooded_unwind(const uint64_t *code, size_t code_len, uint64_t *glob, size_t glob_len,
+                        uint64_t *heap, size_t heap_len, const uint64_t *stack, size_t stack_len,
+                        uint64_t *st, size_t st_len) {
+    return 0;
+}

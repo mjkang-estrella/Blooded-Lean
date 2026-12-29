@@ -7,6 +7,7 @@
 // Unsupported, or become an instruction that declines if it is ever reached.
 using Word = uint64_t;
 struct Unsupported {};
+constexpr unsigned max_locals = 250;
 struct Unsplittable {}; // see Compiler::split
 
 // Globals 0 and 1 are never evaluated. Proofs in a constructor get their own
@@ -24,6 +25,7 @@ struct ExprHash { size_t operator()(expr const & e) const { return hash(e); } };
 
 struct Recursor {
     unsigned params, motives, minors, indices, major;
+    unsigned motive; // the one for the major premise
     bool k, nat;
     std::vector<expr> targets; // for rule K: indices of the constructor in terms of the parameters
     struct Rule { unsigned fields, recursive, minor; expr rhs; };
@@ -33,7 +35,8 @@ struct Recursor {
 struct Constant_ {
     enum Kind { Definition, Ctor, Rec, Lift, Other } kind = Other;
     int op = None;
-    unsigned arity = 0, params = 0, fields = 0, index = 0;
+    unsigned arity = 0, params = 0, fields = 0, index = 0, universes = 0;
+    name induct; // of a constructor or recursor
     bool inlined = false;
     unsigned height = 0; // definitions with a larger one unfold first
     expr value;
@@ -63,7 +66,7 @@ struct Binding {
     bool fragile = false; // mentions a recursive result of a split loop
     bool poison = false;  // a component that does not exist in a split loop
 };
-struct EnvNode { Val value; int parent; };
+struct EnvNode { Val value; int parent; bool fragile, shared = false; };
 
 struct Operand {
     enum Class : uint8_t { Const, Arg, Captured, Local, Self } cls = Const;
@@ -84,6 +87,7 @@ struct Block {
     struct Ref { size_t pos; Operand::Class cls; Word index; bool use, tagged; };
     std::vector<Ref> refs;
     std::vector<size_t> labels; // words holding block relative addresses
+    std::vector<size_t> sites;  // words that will hold the number of a call site
     std::vector<Operand> captured;
     std::unordered_map<int, Operand> known;
     std::vector<std::pair<int, std::optional<Operand>>> trail;
@@ -101,7 +105,12 @@ struct Block {
         refs.push_back({code.size(), Operand::Local, local, false, false});
         emit(0);
     }
-    unsigned fresh() { unsigned r = next++; peak = std::max(peak, next); return r; }
+    unsigned fresh() {
+        if (next >= max_locals) throw Unsupported(); // early, because leaving deep recursion is slow
+        unsigned r = next++;
+        peak = std::max(peak, next);
+        return r;
+    }
     void label(size_t at) { labels.push_back(code.size()); emit(at); }
     void set(int id, Operand const & o) {
         auto it = known.find(id);
@@ -142,6 +151,11 @@ struct Compiler {
     unsigned failures = 0; // split loops given up
     unsigned fuel = 60000, inlines = 1500;
     unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
+    unsigned long spent = 0;
+    // Local functions with several uses. They are expanded until the unit has
+    // grown by a number of copies, and become closures after that.
+    std::map<std::pair<object *, int>, int> functions;
+    unsigned copies = 64;
     explicit Compiler(Machine & m): m(m) {}
 
     enum class Mode { Lazy, Strict, Tail, Peek };
@@ -149,12 +163,13 @@ struct Compiler {
     struct Head { Kind kind; Val val; Constant_ const * info = nullptr; };
 
     void spend() {
+        ++spent;
         if (fuel-- == 0) throw Unsupported();
         check_system("blooded: compile", true);
     }
 
     // Environments and bindings.
-    int extend(int env, Val const & v) { envs.push_back({v, env}); return envs.size() - 1; }
+    int extend(int env, Val const & v) { envs.push_back({v, env, fragile(v)}); return envs.size() - 1; }
     Val const & lookup(int env, unsigned i) const {
         while (env >= 0 && i) { env = envs[env].parent; --i; }
         if (env < 0) throw Unsupported();
@@ -204,15 +219,17 @@ struct Compiler {
         }
     }
     // A closure that can be translated more than once must not duplicate the
-    // work of the delayed values it mentions.
+    // work of the delayed values it mentions. Each entry is visited once.
     void share(Val const & v, unsigned depth = 0) {
+        spend();
+        if (depth > 1000) return;
         if (v.bind >= 0) {
             if (bindings[v.bind].delayed && bindings[v.bind].once) {
                 bindings[v.bind].once = false;
                 if (auto data = constructor(*bindings[v.bind].owner, bindings[v.bind].value)) {
                     Binding named = bindings[data->bind];
                     bindings[v.bind] = named;
-                } else if (depth < 32) share(Val(bindings[v.bind].value), depth + 1);
+                } else share(Val(bindings[v.bind].value), depth + 1);
             }
             return;
         }
@@ -220,8 +237,9 @@ struct Compiler {
         unsigned range = get_loose_bvar_range(v.e);
         int env = v.env;
         for (unsigned i = 0; i < range && env >= 0; ++i, env = envs[env].parent) {
-            Val w = envs[env].value;
-            if (w.bind >= 0 || depth < 32) share(w, depth + 1);
+            if (envs[env].shared) continue;
+            envs[env].shared = true;
+            share(Val(envs[env].value), depth + 1);
         }
     }
     // A local definition that only mentions closed terms is closed itself and
@@ -248,6 +266,10 @@ struct Compiler {
     }
     Val delay(Block & b, Val const & v, bool once) {
         if (v.bind >= 0) { if (!once) share(v); return v; }
+        if (!once && is_lambda(v.e) && !fragile(v)) {
+            auto known = functions.emplace(std::make_pair(v.e.raw(), v.env), bindings.size());
+            if (known.second) bindings.push_back({&b, true, false, v});
+        }
         if (v.env < 0) return v;
         int self;
         if (is_lambda(v.e) || partial(b, v, self)) { if (!once) share(v); return v; }
@@ -260,8 +282,18 @@ struct Compiler {
         if (v.bind >= 0) return bindings[v.bind].fragile;
         unsigned range = v.env < 0 ? 0 : get_loose_bvar_range(v.e);
         for (int env = v.env; range > 0 && env >= 0; --range, env = envs[env].parent)
-            if (fragile(envs[env].value)) return true;
+            if (envs[env].fragile) return true;
         return false;
+    }
+    // Whether some step function uses a recursive result. Unclear cases count.
+    bool uses_recursion(Recursor const & r, Val const * minors);
+    // The binding of a local function that should not be expanded again.
+    std::optional<int> function(Block const & b, Val const & v) {
+        auto it = functions.find({v.e.raw(), v.env});
+        if (it == functions.end()) return {};
+        if (copies) { --copies; return {}; }
+        for (Block const * p = &b; p; p = p->parent) if (p == bindings[it->second].owner) return it->second;
+        return {};
     }
     // Name the fields of a shared constructor application, so projections and
     // matches can use them without building or duplicating anything.
@@ -307,6 +339,9 @@ struct Compiler {
     Head view(Block & b, Val v, std::vector<Val> & args);
     Offset offset(Block & b, Val v);
     bool convertible(Block & b, Val v, Val w);
+    template<typename F> bool probe(F const & f);
+    std::optional<int> opaque_scrutinee(Block & b, Val v, expr & maker);
+    bool returns(Block & b, Recursor const & r, std::vector<Val> const & args, name const & type);
     bool obligations(Block & b, Val const & v, Val const & w, std::vector<std::pair<Val, Val>> & open);
     bool reflexive(Block & b, Recursor const & r, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open = nullptr);
 
@@ -328,7 +363,7 @@ struct Compiler {
     Operand strict(Block & b, Val const & v);
     Operand force(Block & b, Operand const & o);
     Operand prim(Block & b, int op, Val const & x, Val const & y);
-    Operand residue(Block & b, Val const & v, Operand const & m, unsigned & budget);
+    Operand residue(Block & b, Val const & v, Operand const & m, unsigned & budget, bool powers = true);
     Operand atom(Block & b, Val const & v);
     bool cheap(Block & b, Val const & v, unsigned depth);
     bool partial(Block & b, Val const & v, int & self);

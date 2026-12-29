@@ -15,7 +15,7 @@ namespace blooded
 // Heap objects start with kind | aux << 4 | payload size << 32.
 //   1 THUNK  code, captured..      6 BIG   limbs.., top limb nonzero
 //   2 AP     function, args..      7 IND   value, unused..
-//   3 FUN    code, captured..      8 BUSY  unused..
+//   3 FUN    code, captured..      8 BUSY  as before, aux = kind before, 0 after a collection
 //   4 PAP    function, args..      9 MOVED forwarding value, only during collection
 //   5 CON    fields.., aux = constructor index
 //  10 WIDE   offset, limb count: a Nat stored in `big`, where it never moves
@@ -36,12 +36,13 @@ namespace blooded
 // on it to share repeated calls. `memo` recovers this for function calls. It
 // starts with MEMO_SITES counters, completed misses | hits << 32, and continues
 // with entries [hash, key, value, site << 48 | cost << 1 | used] in sets of two. A key is an
-// object [function, arguments..]. Suspended arguments are copied into it,
-// because evaluation overwrites the original. The hash describes the structure
-// of the arguments, which changes while parts of them are evaluated. So a call
-// is recorded a second time under the identity of its evaluated arguments, with
-// bit 1 of the hash set. Collection moves objects and rehashes those entries.
-// A site that rarely hits stops using the table. Misses count on completion, so
+// object [function, arguments..]. Suspended arguments and suspended fields are
+// copied into it, because evaluation overwrites the original. The hash describes
+// the structure of the arguments, which changes while parts of them are
+// evaluated. So a call is recorded again under the hash that its key has on
+// completion, and under the identity of its evaluated arguments, with bit 1 of
+// the hash set. Collection moves objects and rehashes those entries.
+// A site that rarely hits stops using the table for a while. Misses count on completion, so
 // the first descent of a deep recursion does not count against it. Short calls
 // without shared calls inside are not recorded, unless parts of their result are
 // still suspended.
@@ -53,9 +54,10 @@ namespace blooded
 // 3 stack pointer, 4 heap pointer, 5 live registers, 6 time in instructions,
 // 7 requested global or large result, 10 arithmetic opcode, 11 words needed,
 // 12 time of the last shared call, 13 evicted entries,
-// 14 drop unused entries: 1 of sites that rarely hit, 2 of all sites.
-// Result: 0 decline, 1 finished, 2 step limit, 3 compile global st[7],
-// 4 collect garbage, 5 grow the stack, 6 large arithmetic.
+// 14 drop unused entries: 1 of sites that rarely hit, 2 of all sites,
+// 15 budget of a comparison.
+// Result: 0 malformed, 1 finished, 2 step limit, 3 compile global st[7],
+// 4 collect garbage, 5 grow the stack, 6 large arithmetic, 7 stuck.
 
 // Global 0 stands for proofs, global 1 for types and everything unsupported.
 priv const PROOF: u64 = 2
@@ -63,6 +65,9 @@ priv const ERASED: u64 = 10
 priv const NAT_LIMIT: u64 = 9223372036854775808
 priv const MEMO_SITES: u64 = 4096
 priv const MEMO_SHORT: u64 = 48
+priv const SHAPE: u64 = 3
+priv const FIELDS: u64 = 16
+priv const SAME_BUDGET: u64 = 4096
 priv const COST: u64 = 281474976710654
 
 priv fn operand(regs: [u64], x: u64) -> u64 {
@@ -99,20 +104,41 @@ priv fn limb(code: [u64], heap: [u64], big: [u64], v: u64, i: u64) -> u64 {
     heap[(v >> 3) + 1 + i]
 }
 
+// Order of two numbers with the same number of limbs, encoded as below.
+priv fn order(a: [u64], b: [u64]) -> u64 {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] < b[i] { 0 } else { 2 } }
+    }
+    1
+}
+
+// Compare limbs with the long number y of the same length.
+priv fn order_with(code: [u64], heap: [u64], big: [u64], a: [u64], y: u64) -> u64 {
+    let n = a.len()
+    let p = (y >> 3) + 1
+    if (y & 7) == 6 { return order(a, code[p..p + n]) }
+    if (heap[p - 1] & 15) == 10 { return order(a, big[heap[p]..heap[p] + n]) }
+    order(a, heap[p..p + n])
+}
+
 // -1, 0, 1 encoded as 0, 1, 2.
 priv fn compare(code: [u64], heap: [u64], big: [u64], x: u64, y: u64) -> u64 {
-    if (x & 1) == 1 && (y & 1) == 1 { return if x < y { 0 } else if x == y { 1 } else { 2 } }
+    if x == y { return 1 }
+    if (x & 1) == 1 && (y & 1) == 1 { return if x < y { 0 } else { 2 } }
     let n = limbs(code, heap, x)
     let m = limbs(code, heap, y)
     if n != m { return if n < m { 0 } else { 2 } }
-    let i = n
-    while i > 0 {
-        i -= 1
-        let a = limb(code, heap, big, x, i)
-        let b = limb(code, heap, big, y, i)
-        if a != b { return if a < b { 0 } else { 2 } }
+    if n == 1 {
+        let a = limb(code, heap, big, x, 0)
+        let b = limb(code, heap, big, y, 0)
+        return if a < b { 0 } else if a == b { 1 } else { 2 }
     }
-    1
+    let p = (x >> 3) + 1
+    if (x & 7) == 6 { return order_with(code, heap, big, code[p..p + n], y) }
+    if (heap[p - 1] & 15) == 10 { return order_with(code, heap, big, big[heap[p]..heap[p] + n], y) }
+    order_with(code, heap, big, heap[p..p + n], y)
 }
 
 // Finish a large result written at heap[at + 1 ..= at + n]. Returns the value
@@ -247,8 +273,10 @@ priv fn large(code: [u64], mut heap: [u64], big: [u64], op: u64, x: u64, y: u64,
     0
 }
 
-// Tagged a^b, or 0 when it leaves the immediate range.
+// Tagged a^b, or 0 when it leaves the immediate range. Lean refuses exponents
+// beyond 32 bits whatever the base, so the bridge decides those.
 priv fn power(a: u64, b: u64) -> u64 {
+    if b > 4294967295 { return 0 }
     if b == 0 || a == 1 { return 3 }
     if a == 0 { return 1 }
     if b > 62 { return 0 }
@@ -373,7 +401,8 @@ priv fn quick(op: u64, x: u64, y: u64) -> u64 {
         9 => (x & y) | 1,
         10 => x | y,
         11 => (x ^ y) | 1,
-        12 => if a == 0 { 1 } else if b < 63 && (a >> (63 - b)) == 0 { (a << (b + 1)) | 1 } else { 0 },
+        // Zero is no exception to the limit on the distance.
+        12 => if a == 0 && b < 65536 { 1 } else if a != 0 && b < 63 && (a >> (63 - b)) == 0 { (a << (b + 1)) | 1 } else { 0 },
         13 => if b > 63 { 1 } else { ((a >> b) << 1) | 1 },
         _ => 0,
     }
@@ -430,6 +459,14 @@ priv fn mix(h: u64, x: u64) -> u64 {
     y ^ (y >> 29)
 }
 
+// Depth left inside an object with n fields. Wide objects count twice, which
+// bounds the work of a shallow traversal.
+@inline
+priv fn below(n: u64, depth: u64) -> u64 {
+    let used: u64 = if n > 4 { 2 } else { 1 }
+    if depth > used { depth - used } else { 0 }
+}
+
 // Hash of a settled value, up to `depth` levels of structure.
 priv fn digest(code: [u64], glob: [u64], heap: [u64], big: [u64], x: u64, depth: u64) -> u64 {
     if (x & 1) == 1 || (x & 7) == 2 { return x }
@@ -438,11 +475,12 @@ priv fn digest(code: [u64], glob: [u64], heap: [u64], big: [u64], x: u64, depth:
     if (x & 7) != 0 { return 0 }
     let p = x >> 3
     let k = heap[p] & 15
-    if k == 8 || size_of(heap[p]) > 8 || depth == 0 { return k }
+    if k == 8 || size_of(heap[p]) > FIELDS || depth == 0 { return k }
+    let next = below(size_of(heap[p]), depth)
     let h = heap[p]
     for i in 1..=size_of(heap[p]) {
         let y = heap[p + i]
-        if i > 1 || (k != 1 && k != 3) { y = digest(code, glob, heap, big, settle(glob, heap, y), depth - 1) }
+        if i > 1 || (k != 1 && k != 3) { y = digest(code, glob, heap, big, settle(glob, heap, y), next) }
         h = mix(h, y)
     }
     h
@@ -463,7 +501,7 @@ priv fn equal(code: [u64], glob: [u64], heap: [u64], big: [u64], x0: u64, y0: u6
     let p = x >> 3
     let q = y >> 3
     let k = heap[p] & 15
-    if heap[p] != heap[q] || k == 0 || k > 5 || size_of(heap[p]) > 8 { return 0 }
+    if heap[p] != heap[q] || k == 0 || k > 5 || size_of(heap[p]) > FIELDS { return 0 }
     let left = budget - 1
     let i = size_of(heap[p])
     while i > 0 && left > 0 {
@@ -476,36 +514,43 @@ priv fn equal(code: [u64], glob: [u64], heap: [u64], big: [u64], x0: u64, y0: u6
 }
 
 // Compare two words that stand for terms of the same type. Agreement implies
-// that Lean's conversion test succeeds: constructors agree if their fields do,
-// proofs are irrelevant, and a single object agrees with itself. Returns 0 if
-// the terms may differ, the unused budget shifted left with bit 0 set if they
-// agree, and otherwise a suspension that has to be evaluated first.
-priv fn same(code: [u64], glob: [u64], heap: [u64], big: [u64], x0: u64, y0: u64, budget: u64) -> u64 {
-    if budget == 0 { return 0 }
-    let left = budget - 1
-    let x = settle(glob, heap, x0)
-    let y = settle(glob, heap, y0)
-    if x == y {
-        if (x & 7) != 2 || x == PROOF { return (left << 1) | 1 }
-        let k = glob[(x >> 3) * 4]
-        return if k == 5 || k == 6 { 0 } else { (left << 1) | 1 }
+// that Lean's conversion test succeeds: numbers and constructors agree if their
+// fields do, and proofs are irrelevant. Types and functions never agree, even
+// if the words are equal. Erased types make different terms share one object,
+// for example when a polymorphic function returns a remembered result.
+// Returns 0 if the terms may differ, 1 if they agree, and otherwise a
+// suspension that has to be evaluated first. The unused budget goes to st[15].
+priv fn same(code: [u64], glob: [u64], heap: [u64], big: [u64], mut st: [u64], x0: u64, y0: u64, depth: u64) -> u64 {
+    let x1 = x0
+    let y1 = y0
+    loop {
+        if st[15] == 0 { return 0 }
+        st[15] -= 1
+        let x = settle(glob, heap, x1)
+        let y = settle(glob, heap, y1)
+        if x == PROOF && y == PROOF { return 1 }
+        if x == PROOF || y == PROOF || x == ERASED || y == ERASED { return 0 }
+        if !is_value(glob, heap, x) { return x }
+        if !is_value(glob, heap, y) { return y }
+        if limbs(code, heap, x) != 0 && limbs(code, heap, y) != 0 {
+            st[15] -= std.num.min(st[15], limbs(code, heap, x) >> 4)
+            return if compare(code, heap, big, x, y) == 1 { 1 } else { 0 }
+        }
+        if (x & 7) == 2 { return if x == y && glob[(x >> 3) * 4] == 7 { 1 } else { 0 } }
+        if (x & 7) != 0 || (y & 7) != 0 { return 0 }
+        let p = x >> 3
+        let q = y >> 3
+        if heap[p] != heap[q] || (heap[p] & 15) != 5 { return 0 }
+        let n = size_of(heap[p])
+        if n > 1 && depth == 0 { return 0 }
+        // Lists are long, so the last field needs no recursion.
+        for i in 1..n {
+            let r = same(code, glob, heap, big, mut st, heap[p + i], heap[q + i], depth - 1)
+            if r != 1 { return r }
+        }
+        x1 = heap[p + n]
+        y1 = heap[q + n]
     }
-    if x == PROOF || y == PROOF || x == ERASED || y == ERASED { return 0 }
-    if !is_value(glob, heap, x) { return x }
-    if !is_value(glob, heap, y) { return y }
-    if limbs(code, heap, x) != 0 && limbs(code, heap, y) != 0 {
-        return if compare(code, heap, big, x, y) == 1 { (left << 1) | 1 } else { 0 }
-    }
-    if (x & 7) != 0 || (y & 7) != 0 { return 0 }
-    let p = x >> 3
-    let q = y >> 3
-    if heap[p] != heap[q] || (heap[p] & 15) != 5 { return 0 }
-    for i in 1..=size_of(heap[p]) {
-        let r = same(code, glob, heap, big, heap[p + i], heap[q + i], left)
-        if (r & 1) == 0 { return r }
-        left = r >> 1
-    }
-    (left << 1) | 1
 }
 
 // Contribution of a settled word to an identity hash, 0 for suspensions.
@@ -537,6 +582,12 @@ priv fn key_identity(code: [u64], glob: [u64], heap: [u64], big: [u64], key: u64
         h = mix(h, d)
     }
     if object { identity_hash(h) } else { 0 }
+}
+
+@inline
+priv fn count_hit(mut memo: [u64], site: u64) {
+    if memo[site] >= NAT_LIMIT { memo[site] = ((memo[site] >> 33) << 32) | ((memo[site] & 4294967295) >> 1) }
+    memo[site] += 4294967296
 }
 
 // Slot that holds this hash, or 0.
@@ -572,12 +623,47 @@ priv fn memo_store(mut memo: [u64], mut st: [u64], h: u64, key: u64, v: u64, sit
     memo[at + 3] = (site << 48) | (std.num.min(cost, COST >> 1) << 1)
 }
 
-// Words to copy for an argument that evaluation would overwrite.
-@inline
-priv fn snapshot_size(heap: [u64], x: u64) -> u64 {
+// Words to copy for a settled argument that evaluation would overwrite: a
+// suspension, or a constructor with suspensions among its fields.
+priv fn snapshot_size(glob: [u64], heap: [u64], x: u64, depth: u64) -> u64 {
     if (x & 7) != 0 { return 0 }
-    let k = heap[x >> 3] & 15
-    if (k == 1 || k == 2) && size_of(heap[x >> 3]) <= 8 { size_of(heap[x >> 3]) + 1 } else { 0 }
+    let p = x >> 3
+    let k = heap[p] & 15
+    let n = size_of(heap[p])
+    if n > FIELDS { return 0 }
+    if k == 1 || k == 2 { return n + 1 }
+    if k != 5 || depth == 0 { return 0 }
+    let words: u64 = 0
+    for i in 1..=n { words += snapshot_size(glob, heap, settle(glob, heap, heap[p + i]), below(n, depth)) }
+    if words == 0 { 0 } else { words + n + 1 }
+}
+
+// Copy such an argument to `at`, given the depth that applies to its fields.
+// Returns the end of the copy.
+priv fn snapshot(glob: [u64], mut heap: [u64], x: u64, at: u64, inner: u64) -> u64 {
+    let p = x >> 3
+    let n = size_of(heap[p])
+    let end = at + n + 1
+    heap[at] = heap[p]
+    if (heap[p] & 15) != 5 {
+        for i in 1..=n { heap[at + i] = heap[p + i] }
+        return end
+    }
+    for i in 1..=n {
+        let y = settle(glob, heap, heap[p + i])
+        if snapshot_size(glob, heap, y, inner) > 0 {
+            heap[at + i] = end << 3
+            end = snapshot(glob, mut heap, y, end, below(size_of(heap[y >> 3]), inner))
+        } else { heap[at + i] = y }
+    }
+    end
+}
+
+// Structural hash of a key object.
+priv fn key_hash(code: [u64], glob: [u64], heap: [u64], big: [u64], key: u64) -> u64 {
+    let h: u64 = 17
+    for i in 1..=size_of(heap[key]) { h = mix(h, digest(code, glob, heap, big, settle(glob, heap, heap[key + i]), SHAPE)) }
+    structure_hash(h)
 }
 
 // Instructions. Operands are values or register references.
@@ -865,12 +951,11 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     pc += 7
                 }
                 13 => {
-                    let r = same(code, glob, heap, big, operand(regs, code[pc + 1]), operand(regs, code[pc + 2]), 256)
-                    if r == 0 { return save(mut st, now, 0, pc, 0, sp, hp, top, 0) }
-                    if (r & 1) == 1 {
-                        now += (513 - r) >> 2
-                        pc += 4
-                    } else {
+                    st[15] = SAME_BUDGET
+                    let r = same(code, glob, heap, big, mut st, operand(regs, code[pc + 1]), operand(regs, code[pc + 2]), 64)
+                    now += (SAME_BUDGET - st[15]) >> 1
+                    if r == 0 { return save(mut st, now, 0, pc, 0, sp, hp, top, 7) }
+                    if r == 1 { pc += 4 } else {
                         // Evaluate a suspended part, then start again.
                         let d = code[pc + 3]
                         let n = code[d + 2]
@@ -878,7 +963,6 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         for i in 0..n { stack[sp + i] = regs[code[d + 3 + i]] }
                         sp += n + 1
                         stack[sp - 1] = 4 | (d << 4)
-                        now += 16
                         v = r
                         top = 0
                         mode = 1
@@ -896,22 +980,24 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         if site >= MEMO_SITES { return 0 }
                         let c = memo[site] & 4294967295
                         use = c < 1024 || (memo[site] >> 32) * 16 > c
+                        // From time to time the site gets another chance.
+                        if !use { memo[site] = if c < 16384 { memo[site] + 1 } else { 960 | (60u64 << 32) } }
                     }
                     let found = false
                     if use {
                         let words = n + 2
-                        let h = mix(17, digest(code, glob, heap, big, f, 2))
+                        let h = mix(17, digest(code, glob, heap, big, f, SHAPE))
                         let e = identity(code, glob, heap, big, f)
                         let whole = true
                         let object = (e & 1) == 0
                         e = mix(19, e)
                         for i in 0..n {
                             let a = settle(glob, heap, operand(regs, code[pc + 4 + i]))
-                            h = mix(h, digest(code, glob, heap, big, a, 2))
+                            h = mix(h, digest(code, glob, heap, big, a, SHAPE))
                             let d = identity(code, glob, heap, big, a)
                             if d == 0 { whole = false } else if (d & 1) == 0 { object = true }
                             e = mix(e, d)
-                            words += snapshot_size(heap, a)
+                            words += snapshot_size(glob, heap, a, SHAPE)
                         }
                         h = structure_hash(h)
                         let slot = memo_find(memo, h)
@@ -921,7 +1007,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                             if slot != 0 {
                                 let key = memo[slot + 1] >> 3
                                 let left: u64 = 0
-                                if size_of(heap[key]) == n + 1 { left = equal(code, glob, heap, big, heap[key + 1], f, 64) }
+                                if size_of(heap[key]) == n + 1 { left = equal(code, glob, heap, big, heap[key + 1], f, 256) }
                                 let i: u64 = 0
                                 while left > 0 && i < n {
                                     left = equal(code, glob, heap, big, heap[key + 2 + i], operand(regs, code[pc + 4 + i]), left)
@@ -933,7 +1019,10 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         }
                         st[12] = now
                         if found {
-                            memo[site] += 4294967296
+                            // Credit goes to the site that asked and the site that recorded.
+                            let source = memo[slot + 3] >> 48
+                            count_hit(mut memo, site)
+                            if source != site { count_hit(mut memo, source) }
                             memo[slot + 3] = memo[slot + 3] | 1
                             v = memo[slot + 2]
                             top = 0
@@ -953,11 +1042,10 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                             hp += n + 2
                             for i in 0..n {
                                 let a = settle(glob, heap, operand(regs, code[pc + 4 + i]))
-                                let k = snapshot_size(heap, a)
-                                if k > 0 {
-                                    for j in 0..k { heap[hp + j] = heap[(a >> 3) + j] }
+                                if snapshot_size(glob, heap, a, SHAPE) > 0 {
+                                    let end = snapshot(glob, mut heap, a, hp, below(size_of(heap[a >> 3]), SHAPE))
                                     a = hp << 3
-                                    hp += k
+                                    hp = end
                                 }
                                 heap[key + 2 + i] = a
                             }
@@ -1001,7 +1089,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         pc = code[pc + 6]
                     }
                 }
-                _ => { return save(mut st, now, 0, pc, 0, sp, hp, top, 0) }
+                _ => { return save(mut st, now, 0, pc, 0, sp, hp, top, 7) }
             }
         } else if mode == 1 {
             // Enter v. Pending arguments, if any, are on the stack.
@@ -1028,7 +1116,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                 } else if kind == 0 {
                     st[7] = v >> 3
                     return save(mut st, now, 1, 0, v, sp, hp, 0, 3)
-                } else { return save(mut st, now, 1, 0, v, sp, hp, 0, 0) }
+                } else { return save(mut st, now, 1, 0, v, sp, hp, 0, 7) }
             } else if tag == 0 {
                 let p = v >> 3
                 let h = heap[p]
@@ -1046,7 +1134,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     let n = size_of(h) - 1
                     if code[pc] != 0 || code[pc + 1] != n || n > 256 { return 0 }
                     for i in 0..n { regs[i] = heap[p + 2 + i] }
-                    heap[p] = 8 | (size_of(h) << 32)
+                    heap[p] = 8 | (kind << 4) | (size_of(h) << 32)
                     pc += 3
                     top = n
                     mode = 0
@@ -1061,7 +1149,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         sp += n + 1
                         stack[sp - 1] = 1 | (n << 4)
                     }
-                    heap[p] = 8 | (size_of(h) << 32)
+                    heap[p] = 8 | (kind << 4) | (size_of(h) << 32)
                     v = heap[p + 1]
                 } else { return 0 }
             } else { return 0 }
@@ -1101,13 +1189,39 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
             } else if kind == 5 {
                 let start = stack[sp - 2] >> 1
                 let site = h >> 8
+                let key = stack[sp - 4]
+                let other = stack[sp - 5]
+                let useful = st[12] != start || now - start >= MEMO_SHORT || ((v & 7) == 0 && (heap[v >> 3] & 15) < 6)
+                // The next such call may find the same values further evaluated.
+                let words: u64 = 0
+                if useful && other != 1 && other != key {
+                    for i in 1..=size_of(heap[other >> 3]) { words += snapshot_size(glob, heap, settle(glob, heap, heap[(other >> 3) + i]), SHAPE) }
+                    if words > 0 { words += size_of(heap[other >> 3]) + 1 }
+                    if hp + words > room {
+                        st[11] = words
+                        return save(mut st, now, 2, 0, v, sp, hp, 0, 4)
+                    }
+                }
                 if (memo[site] & 4294967295) < 4294967295 { memo[site] += 1 }
-                if st[12] != start || now - start >= MEMO_SHORT || ((v & 7) == 0 && (heap[v >> 3] & 15) < 6) {
-                    memo_store(mut memo, mut st, stack[sp - 3], stack[sp - 4], v, site, now - start)
-                    let other = stack[sp - 5]
+                if useful {
+                    let first = stack[sp - 3]
+                    let cost = now - start
+                    memo_store(mut memo, mut st, first, key, v, site, cost)
+                    if other != 1 && other != key {
+                        let h = key_hash(code, glob, heap, big, key >> 3)
+                        if h != first { memo_store(mut memo, mut st, h, key, v, site, cost) }
+                        let k = key_hash(code, glob, heap, big, other >> 3)
+                        if k != h && k != first {
+                            if words > 0 {
+                                let end = snapshot(glob, mut heap, other, hp, SHAPE)
+                                memo_store(mut memo, mut st, k, hp << 3, v, site, cost)
+                                hp = end
+                            } else { memo_store(mut memo, mut st, k, other, v, site, cost) }
+                        }
+                    }
                     if other != 1 {
                         let h = key_identity(code, glob, heap, big, other >> 3)
-                        if h != 0 { memo_store(mut memo, mut st, h, other, v, site, now - start) }
+                        if h != 0 { memo_store(mut memo, mut st, h, other, v, site, cost) }
                     }
                 }
                 sp -= 5
@@ -1217,6 +1331,36 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
     }
 }
 
+// Abandon a run. Everything under evaluation becomes a suspension again, so
+// finished work stays valid. Returns 0 if a collection already dropped the
+// contents of one of them.
+@export("blooded_unwind")
+pub fn unwind(code: [u64], mut glob: [u64], mut heap: [u64], stack: [u64], mut st: [u64]) -> u64 {
+    let sp = st[3]
+    while sp > 0 {
+        let h = stack[sp - 1]
+        let kind = h & 15
+        if kind == 1 { sp -= (h >> 4) + 1 }
+        else if kind == 2 {
+            let p = stack[sp - 2] >> 3
+            let before = (heap[p] >> 4) & 15
+            if (heap[p] & 15) != 8 || before == 0 { return 0 }
+            heap[p] = before | (size_of(heap[p]) << 32)
+            sp -= 2
+        } else if kind == 3 {
+            let g = (h >> 4) * 4
+            if glob[g] != 5 { return 0 }
+            glob[g] = 2
+            sp -= 1
+        } else if kind == 4 { sp -= code[(h >> 4) + 2] + 1 }
+        else if kind == 5 { sp -= 5 }
+        else { return 0 }
+    }
+    st[3] = 0
+    st[5] = 0
+    1
+}
+
 // Copy one word's referent into the new heap and return its new address.
 // Indirections disappear here. Never look through a global: its value may
 // already be an address in the new heap.
@@ -1231,7 +1375,7 @@ priv fn forward(mut from: [u64], mut into: [u64], mut st: [u64], x: u64) -> u64 
     // A suspension under evaluation only needs room for its result.
     let n = if kind == 8 { 1 } else { size_of(h) }
     let at = st[4]
-    into[at] = (h & 4294967295) | (n << 32)
+    into[at] = if kind == 8 { 8 | (n << 32) } else { (h & 4294967295) | (n << 32) }
     for i in 1..=n { into[at + i] = from[p + i] }
     st[4] = at + n + 1
     from[p] = 9 | (n << 32)
@@ -1439,4 +1583,43 @@ test "collection keeps shared structure, drops indirections and rejects bad fram
     st[3] = 1
     stack[0] = 6
     assert collect(code[0..8], mut glob[0..4], mut into[0..16], mut from[0..16], mut stack[0..4], mut regs[0..4], mut st[0..16], mut memo[0..0], code[0..0]) == 0
+}
+
+test "abandoned runs leave suspensions as they were" {
+    // The stack holds, from the bottom: an update of object 1, a continuation
+    // with one live register, two arguments and an update of constant 1.
+    let code: [u64; 8] = [0, 0, 1, 1, 0, 0, 0, 0]
+    let heap: [u64; 8] = [0, 8 | (1 << 4) | (2u64 << 32), 20, 7, 0, 0, 0, 0]
+    let glob: [u64; 8] = [6, 0, 0, 0, 5, 30, 0, 30]
+    let stack: [u64; 9] = [8, 2, 41, 4 | (1 << 4), 3, 5, 1 | (2 << 4), 3 | (1 << 4), 0]
+    let st: [u64; 16] = [0; 16]
+    st[3] = 8
+    assert unwind(code[0..8], mut glob[0..8], mut heap[0..8], stack[0..9], mut st[0..16]) == 1
+    assert st[3] == 0 && glob[4] == 2 && glob[5] == 30 && heap[1] == 1 | (2u64 << 32) && heap[2] == 20
+    // A collection drops the contents of busy objects.
+    heap[1] = 8 | (1u64 << 32)
+    st[3] = 2
+    assert unwind(code[0..8], mut glob[0..8], mut heap[0..8], stack[0..9], mut st[0..16]) == 0
+}
+
+test "types and functions never agree, equal numbers and constructors do" {
+    let code: [u64; 4] = [2, 1, 9, 0]
+    // objects: 1 pair (5, 3), 4 pair (5, 3), 7 pair (5, type), 10 function,
+    // 13 pair (5, function), 16 pair (5, suspension 19)
+    let heap: [u64; 24] = [0, 5 | (2u64 << 32), 5, 3, 5 | (2u64 << 32), 5, 3, 5 | (2u64 << 32), 5, ERASED,
+                           3 | (2u64 << 32), 0, 3, 5 | (2u64 << 32), 5, 80, 5 | (2u64 << 32), 5, 152, 1 | (1u64 << 32), 0, 0, 0, 0]
+    let glob: [u64; 16] = [6, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 1, 0, 1, 0]
+    let st: [u64; 16] = [0; 16]
+    let pairs: [u64; 21] = [8, 32, 1, 8, 8, 1, 56, 56, 0, 104, 104, 0, 128, 8, 152, 18, 18, 1, 26, 26, 0]
+    for i in 0..7 {
+        st[15] = 100
+        assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], pairs[3 * i], pairs[3 * i + 1], 8) == pairs[3 * i + 2]
+    }
+    st[15] = 100
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], PROOF, PROOF, 8) == 1
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], ERASED, ERASED, 8) == 0
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], 6, 6, 8) == 1
+    // Without budget nothing agrees.
+    st[15] = 1
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], 8, 32, 8) == 0
 }

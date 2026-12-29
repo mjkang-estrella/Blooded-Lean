@@ -167,6 +167,66 @@ bool Compiler::obligations(Block & b, Val const & v, Val const & w, std::vector<
     return true;
 }
 
+// Run a test with its own allowance, so that a failure does not use up the
+// resources of the translation.
+template<typename F> bool Compiler::probe(F const & f) {
+    if (conversion) return f();
+    auto before = std::make_pair(fuel, inlines);
+    unsigned start = conversion = std::min(400u, conversions);
+    bool r = false;
+    try { r = f(); } catch (Unsupported &) {}
+    conversions -= start - conversion;
+    conversion = 0;
+    std::tie(fuel, inlines) = before;
+    return r;
+}
+
+// A run time variable of a type with one constructor that keeps v from
+// reducing. Quotients count, their classes are the values of Quot.mk.
+std::optional<int> Compiler::opaque_scrutinee(Block & b, Val v, expr & maker) {
+    std::optional<int> r;
+    probe([&] {
+        while (true) {
+            std::vector<Val> args;
+            Head h = view(b, v, args);
+            Val next;
+            if (h.kind == Kind::Lift) {
+                next = args[args.size() - 6];
+                maker = m.pattern(name{"Quot", "mk"});
+            } else if (h.kind == Kind::Case && !h.info->rec->k && h.info->rec->rules.size() == 1 && !h.info->rec->nat) {
+                next = args[args.size() - h.info->arity];
+                maker = m.pattern(h.info->induct);
+            } else if (h.kind == Kind::Proj) {
+                next = closure(proj_expr(h.val.e), h.val.env);
+                maker = m.pattern(proj_sname(h.val.e));
+            } else return false;
+            std::vector<Val> inner;
+            Head t = view(b, next, inner);
+            if (t.kind == Kind::Variable && inner.empty() && !bindings[t.val.bind].poison && has_operand(b, t.val.bind)) {
+                Constant_ const & info = m.constant(const_name(maker));
+                if (info.kind != Constant_::Ctor || !info.fields) return false;
+                r = t.val.bind;
+                return true;
+            }
+            v = next;
+        }
+    });
+    return r;
+}
+
+// True if every result of the recursor has the given structure type.
+bool Compiler::returns(Block & b, Recursor const & r, std::vector<Val> const & args, name const & type) {
+    return probe([&] {
+        std::vector<Val> rest;
+        for (unsigned i = 0; i <= r.indices; ++i) {
+            bindings.push_back({&b, false, false, {}});
+            rest.push_back(variable(bindings.size() - 1));
+        }
+        Head h = view(b, args[args.size() - 1 - r.params - r.motive], rest);
+        return h.kind == Kind::Global && const_name(h.val.e) == type;
+    });
+}
+
 // Rule K for a recursor whose only constructor has no fields. The major
 // premise has the type of the constructor if the indices agree. Without a list
 // for open equations the answer is definite.
@@ -176,17 +236,7 @@ bool Compiler::reflexive(Block & b, Recursor const & r, std::vector<Val> const &
     for (unsigned i = 0; i < r.indices; ++i) {
         Val x = closure(r.targets[i], env), y = args[args.size() - 1 - (r.major - r.indices + i)];
         if (is_junk(x) || is_junk(y)) return false;
-        if (x == y) continue;
-        // A failed attempt should not use up the resources of the translation.
-        auto before = std::make_pair(fuel, inlines);
-        bool outer = conversion == 0;
-        if (outer) conversion = std::min(400u, conversions);
-        unsigned start = conversion;
-        bool same = false;
-        try { same = open ? obligations(b, x, y, *open) : convertible(b, x, y); } catch (Unsupported &) {}
-        if (outer) { conversions -= start - conversion; conversion = 0; }
-        std::tie(fuel, inlines) = before;
-        if (!same) return false;
+        if (!(x == y) && !probe([&] { return open ? obligations(b, x, y, *open) : convertible(b, x, y); })) return false;
     }
     return true;
 }

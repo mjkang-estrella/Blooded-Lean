@@ -34,7 +34,7 @@ packages are installed by either script.
 | `BLOODED_KERNEL` | Behavior |
 | --- | --- |
 | `original` (default) | Use Lean's own reduction in the locally rebuilt executable. |
-| `shadow` | Compare both results, report mismatches and return Lean's value. |
+| `shadow` | Run both, report mismatches and use only Lean's own reduction. |
 | `blood` | Use the machine's result on supported terms. This extends the trusted code base. |
 
 Use **unmodified official Lean** for final verification. This executable is for

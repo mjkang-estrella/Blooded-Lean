@@ -6,9 +6,9 @@ compiler and runtime, and the patch all become part of the trusted code.
 Final verification belongs to **unmodified official Lean**, starting from the
 original source and trusted imports.
 
-In `shadow` mode Lean's result is authoritative. Each machine result is compared
-with it, and a disagreement is reported and counted. The default mode
-`original` never starts the machine.
+In `shadow` mode the machine only observes. Each of its results is compared with
+Lean's normal form, a disagreement is reported and counted, and the kernel goes on
+as if the machine did not exist. The default mode `original` never starts it.
 
 ## Why results should agree
 
@@ -17,18 +17,30 @@ kernel: beta, delta, zeta, projections, recursors, quotients and the primitive
 Nat operations. It adds no axioms and never looks inside a theorem or an opaque
 constant. The points that need care are listed here.
 
+- **Typing.** The machine relies on the kernel having checked the term, as Lean's
+  own reduction does. Programs in `MetaM` can ask the kernel to compare terms that
+  have no type. The answers can then differ from Lean's.
+- **Standard types.** Literals, `Nat.rec` and the primitive operations agree only
+  for the usual `Nat` and `Bool`. The machine checks both declarations first.
+  A primitive operation must have no universe parameters, as in Lean's kernel.
 - **Erasure.** Arguments whose type is a sort, a type former or a proposition
   are replaced by a word that declines when evaluated. Proofs never decide a
-  result.
-- **Casts.** `Eq.rec` reduces only if its two sides are the same term or evaluate
-  to the same literal or nullary constructor. The proof itself is not inspected.
-  With equal sides it has the type of `Eq.refl`, so rule K applies.
+  result. Terms that differ only in erased types can share one object, so
+  identity of objects says nothing about types.
+- **Casts.** A recursor with rule K reduces only if the indices of its major
+  premise are convertible to those of the constructor. The proof itself is not
+  inspected. The test during translation follows a subset of Lean's conversion
+  rules and treats a forgotten type as different from everything, itself included.
+  The comparison at run time requires equal numbers and constructors in all fields.
+- **Projected loops.** A loop computes a single component of a pair only if the
+  motive is that pair type at every index.
 - **Unequal results.** Two different literals or constructors are never
   convertible, so `is_def_eq` may answer no without further steps.
 - **Limits.** Primitive operations keep Lean's bounds on exponents, shift
   counts and numeral size. Where Lean refuses, the machine declines.
 - **Reuse.** A recorded call is reused only for the same function and arguments,
-  compared structurally after the hash. Values die with the type checker state
+  compared structurally after the hash. Its value does not depend on erased
+  arguments, because a run that needs one declines. Values die with the type checker state
   that owns Lean's own caches.
 
 The machine can succeed on a term where official Lean runs out of heartbeats,
@@ -40,9 +52,9 @@ differences in resource use.
 
 Blood receives slices of integers and bounds-checks every access. It sees no
 Lean object. The bridge owns all buffers. A malformed program traps, and a trap,
-a failed registration of the thread or an unexpected result declines. Values are
-forgotten after a decline or an interruption, because suspensions may be half
-evaluated.
+a failed registration of the thread or an unexpected result declines. All values
+are forgotten after a trap or an interruption, because the state may be
+incomplete.
 
 A crash, memory corruption by the C++ bridge or a miscompilation is beyond this
 mechanism.
@@ -70,7 +82,10 @@ to repeated work under resource limits.
 - [scripts/fault-test.sh](../scripts/fault-test.sh) links a substitute that
   calls every proposition true. Shadow mode must report it and reject the proof.
   With an injected trap, blood mode must fall back and reject.
-- Unit tests in Blood cover arithmetic beyond one word, a hand-written program
-  and the collector.
+- Several files in `tests/conformance` come from an adversarial review. They
+  contain statements that earlier versions accepted by mistake, `False` among
+  them, and programs that took exponential time.
+- Unit tests in Blood cover arithmetic beyond one word, a hand-written program,
+  comparisons, abandoned runs and the collector.
 
 Tests are not a proof of soundness.

@@ -1,16 +1,17 @@
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
-@@ -6,7 +6,9 @@
+@@ -6,7 +6,10 @@
  */
  #include <utility>
  #include <vector>
 +#include <functional>
  #include <limits>
++#include <map>
 +#include <sys/mman.h>
  #include <climits>
  #include <cstdlib>
  #include "runtime/interrupt.h"
-@@ -22,6 +24,8 @@
+@@ -22,6 +25,8 @@
  #include "kernel/for_each_fn.h"
  #include "kernel/quot.h"
  #include "kernel/inductive.h"
@@ -19,7 +20,7 @@
  
  namespace lean {
  static name * g_kernel_fresh = nullptr;
-@@ -361,11 +365,6 @@
+@@ -361,11 +366,6 @@
      return infer_type_core(e, true);
  }
  
@@ -31,7 +32,7 @@
  expr type_checker::check_ignore_undefined_universes(expr const & e) {
      flet<names const *> updt(m_lparams, nullptr);
      return infer_type_core(e, false);
-@@ -391,6 +390,7 @@
+@@ -391,6 +391,7 @@
  /** \brief Apply normalizer extensions to \c e.
      If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
  optional<expr> type_checker::reduce_recursor(expr const & e, bool cheap_rec, bool cheap_proj) {
@@ -39,7 +40,7 @@
      if (env().is_quot_initialized()) {
          if (optional<expr> r = quot_reduce_rec(e, [&](expr const & e) { return whnf(e); })) {
              return r;
-@@ -466,6 +466,7 @@
+@@ -466,6 +467,7 @@
      If `cheap == true`, then we don't perform delta-reduction when reducing major premise of recursors and projections.
      We also do not cache results. */
  expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
@@ -47,7 +48,7 @@
      scope_rec_depth guard;
      check_system("type checker: whnf", /* do_check_interrupted */ true);
  
-@@ -488,9 +489,13 @@
+@@ -488,9 +490,13 @@
      }
  
      // check cache
@@ -64,7 +65,7 @@
  
      // do the actual work
      expr r;
-@@ -513,6 +518,7 @@
+@@ -513,6 +519,7 @@
          expr f0 = get_app_rev_args(e, args);
          expr f = whnf_core(f0, cheap_rec, cheap_proj);
          if (is_lambda(f)) {
@@ -72,7 +73,7 @@
              unsigned m = 1;
              unsigned num_args = args.size();
              while (is_lambda(binding_body(f)) && m < num_args) {
-@@ -524,6 +530,7 @@
+@@ -524,6 +531,7 @@
                            cheap_rec, cheap_proj);
          } else if (f == f0) {
              if (auto r = reduce_recursor(e, cheap_rec, cheap_proj)) {
@@ -80,7 +81,7 @@
                  if (m_diag) {
                      auto f = get_app_fn(e);
                      if (is_constant(f))
-@@ -545,7 +552,7 @@
+@@ -545,7 +553,7 @@
      }
  
      if (!cheap_rec && !cheap_proj) {
@@ -89,7 +90,7 @@
      }
      return r;
  }
-@@ -587,6 +594,7 @@
+@@ -587,6 +595,7 @@
  
  /* Unfold head(e) if it is a constant */
  optional<expr> type_checker::unfold_definition(expr const & e) {
@@ -97,7 +98,7 @@
      if (is_app(e)) {
          expr f0 = get_app_fn(e);
          if (auto f  = unfold_definition_core(f0)) {
-@@ -648,6 +656,7 @@
+@@ -648,6 +657,7 @@
      if (!is_nat_lit_ext(arg2)) return none_expr();
      nat v1 = get_nat_val(arg1);
      nat v2 = get_nat_val(arg2);
@@ -105,7 +106,7 @@
      nat r(f(v1.raw(), v2.raw()));
      // `add`/`sub`/`mul` can accumulate large numerals in a recursor loop. Their
      // operands are already bounded, so computing `r` is cheap; reject once the
-@@ -662,6 +671,7 @@
+@@ -662,6 +672,7 @@
      if (!is_nat_lit_ext(arg1)) return none_expr();
      expr arg2 = whnf(app_arg(e));
      if (!is_nat_lit_ext(arg2)) return none_expr();
@@ -113,7 +114,7 @@
      nat base = get_nat_val(arg1);
      nat exp  = get_nat_val(arg2);
      size_t k = get_count_arg(env(), exp, "Nat.pow");
-@@ -699,8 +709,13 @@
+@@ -699,8 +710,13 @@
      return f(v1.raw(), v2.raw()) ? some_expr(mk_bool_true()) : some_expr(mk_bool_false());
  }
  
@@ -127,7 +128,7 @@
      if (nargs == 1) {
          expr const & f = app_fn(e);
          if (f == *g_nat_succ) {
-@@ -732,8 +747,17 @@
+@@ -732,8 +748,17 @@
      return none_expr();
  }
  
@@ -145,7 +146,7 @@
      // Do not cache easy cases
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort: case expr_kind::MVar: case expr_kind::Pi:
-@@ -752,9 +776,14 @@
+@@ -752,9 +777,14 @@
      }
  
      // check cache
@@ -163,7 +164,7 @@
  
      expr t = e;
      while (true) {
-@@ -1174,6 +1203,15 @@
+@@ -1174,6 +1204,15 @@
      lbool r = quick_is_def_eq(t, s);
      if (r != l_undef) return r == l_true;
  
@@ -179,7 +180,7 @@
      // Very basic support for proofs by reflection. If `t` has no free variables and `s` is `Bool.true`,
      // we fully reduce `t` and check whether result is `s`.
      // This code path is taken in particular when using the `decide` tactic, which produces
-@@ -1292,8 +1330,10 @@
+@@ -1292,8 +1331,10 @@
  }
  
  type_checker::~type_checker() {
@@ -191,7 +192,7 @@
  }
  
  inline static expr * new_persistent_expr_const(name const & n) {
-@@ -1321,6 +1361,12 @@
+@@ -1321,6 +1362,12 @@
      mark_persistent(g_kernel_fresh->raw());
      g_bool_true    = new name{"Bool", "true"};
      mark_persistent(g_bool_true->raw());
@@ -204,7 +205,7 @@
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
-@@ -1348,6 +1394,9 @@
+@@ -1348,6 +1395,9 @@
  void finalize_type_checker() {
      delete g_kernel_fresh;
      delete g_bool_true;

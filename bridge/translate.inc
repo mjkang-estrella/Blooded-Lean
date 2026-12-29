@@ -5,7 +5,7 @@ static unsigned lambda_depth(expr const & e) { return Machine::lambdas(e); }
 
 // The step functions of a recursor receive the fields and then one recursive
 // result per recursive field. A loop is only needed if some result is used.
-static bool uses_recursion(Recursor const & r, Val const * minors) {
+bool Compiler::uses_recursion(Recursor const & r, Val const * minors) {
     for (size_t j = 0; j < r.rules.size(); ++j) {
         unsigned k = r.rules[j].recursive, n = r.rules[j].fields + k;
         if (!k) continue;
@@ -16,7 +16,12 @@ static bool uses_recursion(Recursor const & r, Val const * minors) {
             if (!is_lambda(*e)) return true;
             e = &binding_body(*e);
         }
-        for (unsigned i = 0; i < k; ++i) if (has_loose_bvar(*e, i)) return true;
+        for (unsigned i = 0; i < k; ++i) {
+            unsigned const limit = 40000;
+            unsigned budget = limit, found = occurrences(*e, i, budget);
+            fuel -= std::min(fuel, (limit - budget) / 8);
+            if (found) return true;
+        }
     }
     return false;
 }
@@ -64,6 +69,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::App: args.push_back(sub(app_arg(e))); v = sub(app_fn(e)); continue;
         case expr_kind::Lambda: {
             if (args.empty()) return {Kind::Lambda, {-1, e, v.env}};
+            if (!functions.empty()) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
             Val a = args.back();
             args.pop_back();
             int env = extend(v.env, bind(b, a, binding_body(e)));
@@ -79,6 +85,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             if (e == *g_nat_zero) return {Kind::Literal, {-1, mk_lit(lean::literal(nat())), -1}};
             Constant_ const & info = m.constant(const_name(e));
             v = {-1, e, -1};
+            if (length(const_levels(e)) != info.universes) throw Unsupported();
             if (info.op != None) {
                 size_t need = info.op == Succ ? 1 : 2;
                 if (args.size() > need) throw Unsupported();
@@ -113,6 +120,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             int rule = -1;
             std::vector<Val> fields;
             if (h.kind == Kind::Ctor && !r.nat && inner.size() == h.info->arity) {
+                if (h.info->induct != info.induct) throw Unsupported();
                 rule = h.info->index;
                 for (unsigned i = h.info->params; i < h.info->arity; ++i) fields.push_back(inner[inner.size() - 1 - i]);
             } else if (r.nat && h.kind == Kind::Literal && is_nat_lit(h.val.e)) {
@@ -141,6 +149,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             std::vector<Val> inner;
             Head h = expose(b, sub(proj_expr(e)), inner, Mode::Peek);
             if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
+                if (h.info->induct != proj_sname(e)) throw Unsupported();
                 v = inner[inner.size() - 1 - h.info->params - index];
                 continue;
             }
@@ -177,10 +186,11 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
             ops.push_back(info && info->use_of(i) ? Operand() : atom(b, arg(i)));
         // Calls consult earlier results. The machine treats tail calls
         // separately, since recording their results needs stack space.
-        if (!ops.empty() && m.sites < 4096) {
+        if (!ops.empty()) {
             bool last = !b.nested && !(b.parent && !b.function);
             b.emit(Share);
-            b.emit(m.sites++ | (last ? 1ULL << 32 : 0));
+            b.sites.push_back(b.code.size());
+            b.emit(last ? 1ULL << 32 : 0);
         } else b.emit(Tail);
         b.operand(f);
         b.emit(ops.size());
@@ -222,17 +232,46 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         for (size_t i = r.major + 1; i < args.size(); ++i) extra.push_back(arg(i));
         std::vector<Val> rest(extra.rbegin(), extra.rend());
         if (r.k) {
+            // Expose the shape of variables that block the conversion test. What
+            // is learned holds for the rest of this block.
+            std::vector<std::pair<int, Binding>> known;
+            struct Restore {
+                Compiler & c; std::vector<std::pair<int, Binding>> & known;
+                ~Restore() { while (!known.empty()) { c.bindings[known.back().first] = known.back().second; known.pop_back(); } }
+            } restore{*this, known};
+            bool agree = false;
+            while (!(agree = reflexive(b, r, args)) && known.size() < 8) {
+                expr maker;
+                std::optional<int> id;
+                for (unsigned i = 0; i < r.indices && !id; ++i) id = opaque_scrutinee(b, arg(r.major - r.indices + i), maker);
+                for (unsigned i = 0; i < r.params && !id; ++i) id = opaque_scrutinee(b, arg(i), maker);
+                if (!id) break;
+                Constant_ const & info = m.constant(const_name(maker));
+                Operand s = strict(b, variable(*id));
+                std::vector<Val> fields;
+                for (unsigned i = 0; i < info.fields; ++i) {
+                    unsigned dst = b.next;
+                    b.emit(Field); b.target(dst); b.operand(s); b.emit(i);
+                    fields.push_back(variable(runtime(b, local_operand(b.fresh(), false))));
+                }
+                Val shape = structure(b, maker, info.params, fields);
+                known.push_back({*id, bindings[*id]});
+                bindings[*id].data = true;
+                bindings[*id].value = bindings[shape.bind].value;
+            }
             // Otherwise compare the values of the indices, as far as the machine
             // can. Then the major premise has the type of the constructor.
-            std::vector<std::pair<Val, Val>> open;
-            if (!reflexive(b, r, args, &open)) { b.emit(Stuck); return; }
-            for (auto const & pair : open) {
-                Operand x = strict(b, pair.first), y = strict(b, pair.second);
-                size_t start = b.code.size();
-                b.emit(Same); b.operand(x); b.operand(y);
-                b.suspensions.push_back({b.code.size(), start, 0, b.next});
-                b.peak = std::max(b.peak, b.next + 1);
-                b.emit(0);
+            if (!agree) {
+                std::vector<std::pair<Val, Val>> open;
+                if (!reflexive(b, r, args, &open)) { b.emit(Stuck); return; }
+                for (auto const & pair : open) {
+                    Operand x = strict(b, pair.first), y = strict(b, pair.second);
+                    size_t start = b.code.size();
+                    b.emit(Same); b.operand(x); b.operand(y);
+                    b.suspensions.push_back({b.code.size(), start, 0, b.next});
+                    b.peak = std::max(b.peak, b.next + 1);
+                    b.emit(0);
+                }
             }
             return tail(b, arg(r.params + r.motives), rest);
         }
@@ -378,7 +417,10 @@ std::optional<Val> Compiler::split(Block & b, Head const & h, std::vector<Val> c
     if (!info || !info->is_inductive() || length(info->to_inductive_val().get_cnstrs()) != 1) return {};
     Constant_ const & ctor = m.constant(head(info->to_inductive_val().get_cnstrs()));
     if (ctor.kind != Constant_::Ctor || index >= ctor.fields) return {};
-    expr maker = mk_constant(head(info->to_inductive_val().get_cnstrs()));
+    // The recursive results have this structure type too only if the motive
+    // does not depend on the index.
+    if (!returns(b, r, args, s)) return {};
+    expr maker = m.pattern(head(info->to_inductive_val().get_cnstrs()));
     auto fixed = fixed_arguments(r, args);
     if (!uses_recursion(r, fixed.data() + r.params + r.motives)) return {};
     // Position of the field behind each recursive result.
@@ -535,9 +577,13 @@ Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
     }
     Operand a, c;
     if (op == Mod && g_nat_max_size >= LEAN_NAT_MAX_SIZE_DEFAULT) {
+        // Like Lean, reach a stuck dividend before evaluating the divisor.
+        std::vector<Val> inner;
+        Head h = expose(b, x, inner, Mode::Peek);
+        if (h.kind != Kind::Prim) a = strict(b, x);
         unsigned budget = 32;
         c = strict(b, y);
-        a = residue(b, x, c, budget);
+        if (h.kind == Kind::Prim) a = residue(b, x, c, budget);
     } else {
         a = strict(b, x);
         c = strict(b, y);
@@ -556,13 +602,17 @@ Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
 
 // Some value congruent to v modulo m. Lean refuses numbers beyond a size limit.
 // The budget and the bound on exponents keep the exact values far below it.
-Operand Compiler::residue(Block & b, Val const & v, Operand const & m, unsigned & budget) {
+// The exact value must stay within Lean's size limit, or Lean would refuse it.
+// Exponents are bounded and a power never occurs inside the base of another
+// one, so all factors together have less than 32 * 63 * 2^16 bits.
+Operand Compiler::residue(Block & b, Val const & v, Operand const & m, unsigned & budget, bool powers) {
     std::vector<Val> args;
     Head h = expose(b, v, args, Mode::Peek);
-    if (h.kind != Kind::Prim || (h.info->op != Mul && h.info->op != Pow && h.info->op != Add) || budget == 0) return strict(b, v);
+    if (h.kind != Kind::Prim || (h.info->op != Mul && h.info->op != Pow && h.info->op != Add) || budget == 0 ||
+        (h.info->op == Pow && !powers)) return strict(b, v);
     --budget;
     int op = h.info->op;
-    Operand x = residue(b, args[1], m, budget), y = op == Pow ? strict(b, args[0]) : residue(b, args[0], m, budget);
+    Operand x = residue(b, args[1], m, budget, powers && op != Pow), y = op == Pow ? strict(b, args[0]) : residue(b, args[0], m, budget, powers);
     unsigned dst = b.next;
     size_t next = 0;
     if (op != Add) {
@@ -676,8 +726,11 @@ Operand Compiler::atom(Block & b, Val const & v) {
 Operand Compiler::close(Block & b, Block & child) {
     Word address = finish(child);
     if (child.captured.empty()) {
-        unsigned g = child.function ? m.add_global(Function, address, child.arity, 0, expr(), false)
-                                    : m.add_global(Constant, address, 0, address, expr(), false);
+        auto known = m.anonymous.find(address);
+        unsigned g = known != m.anonymous.end() ? known->second
+            : child.function ? m.add_global(Function, address, child.arity, 0, expr(), false)
+                             : m.add_global(Constant, address, 0, address, expr(), false);
+        if (known == m.anonymous.end()) m.anonymous.emplace(address, g);
         return {Operand::Const, child.function, global_word(g)};
     }
     unsigned dst = b.next;
@@ -695,7 +748,7 @@ Operand Compiler::close(Block & b, Block & child) {
 Word Compiler::finish(Block & b) {
     for (auto const & r : b.refs) if (r.cls == Operand::Self) b.self = true;
     size_t captured = b.arity, self = captured + b.captured.size(), local = self + (b.self ? 1 : 0);
-    if (local + b.peak > 250) throw Unsupported();
+    if (local + b.peak > max_locals) throw Unsupported();
     auto number = [&](Block::Ref const & r) -> Word {
         switch (r.cls) {
         case Operand::Arg: return r.index;
@@ -706,10 +759,11 @@ Word Compiler::finish(Block & b) {
         }
         lean_unreachable();
     };
-    Word start = m.code.size(), base = start + 3;
-    for (size_t at : b.labels) b.code[at] += base;
     for (auto const & r : b.refs) b.code[r.pos] = r.tagged ? (number(r) << 3) | 4 : number(r);
-    std::vector<Word> descriptors;
+    std::vector<Word> image = {static_cast<Word>(b.arity), static_cast<Word>(b.captured.size()), static_cast<Word>(b.self)};
+    image.insert(image.end(), b.code.begin(), b.code.end());
+    std::vector<size_t> addresses; // words relative to the start of the image
+    for (size_t at : b.labels) { image[at + 3] += 3; addresses.push_back(at + 3); }
     for (auto const & s : b.suspensions) {
         Word dst = local + s.dst;
         bool live[256] = {};
@@ -720,15 +774,39 @@ Word Compiler::finish(Block & b) {
             Word r = number(*it);
             if (it->use && r < dst && !live[r]) { live[r] = true; ++count; }
         }
-        b.code[s.pos] = base + b.code.size() + descriptors.size();
-        descriptors.push_back(base + s.resume);
-        descriptors.push_back(dst);
-        descriptors.push_back(count);
-        for (Word r = 0; r < dst; ++r) if (live[r]) descriptors.push_back(r);
+        image[s.pos + 3] = image.size();
+        addresses.push_back(s.pos + 3);
+        addresses.push_back(image.size());
+        image.insert(image.end(), {static_cast<Word>(s.resume + 3), dst, static_cast<Word>(count)});
+        for (Word r = 0; r < dst; ++r) if (live[r]) image.push_back(r);
     }
-    m.code.insert(m.code.end(), {static_cast<Word>(b.arity), static_cast<Word>(b.captured.size()), static_cast<Word>(b.self)});
-    m.code.insert(m.code.end(), b.code.begin(), b.code.end());
-    m.code.insert(m.code.end(), descriptors.begin(), descriptors.end());
+    // Reuse equal blocks. Suspensions of the same term at different places are
+    // recognized as equal by their code.
+    Word hash = image.size();
+    for (Word w : image) { hash = (hash ^ w) * 11400714819323198485ULL; hash ^= hash >> 29; }
+    enum : char { Plain, Address, Site };
+    std::vector<char> kind(image.size(), Plain);
+    for (size_t at : addresses) kind[at] = Address;
+    for (size_t at : b.sites) kind[at + 3] = Site; // upper half: tail call, lower half: number
+    auto range = m.blocks.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        Word start = it->second;
+        if (start + image.size() > m.code.size()) continue;
+        bool same = true;
+        for (size_t i = 0; same && i < image.size(); ++i) {
+            Word w = image[i], old = m.code[start + i];
+            same = kind[i] == Site ? w >> 32 == old >> 32 : (kind[i] == Address ? w + start : w) == old;
+        }
+        if (same) return start;
+    }
+    Word start = m.code.size();
+    for (size_t at : addresses) image[at] += start;
+    for (size_t at : b.sites) {
+        image[at + 3] |= std::min(m.sites, 4095u);
+        m.sites += m.sites < 4096;
+    }
+    m.code.insert(m.code.end(), image.begin(), image.end());
+    m.blocks.emplace(hash, start);
     return start;
 }
 

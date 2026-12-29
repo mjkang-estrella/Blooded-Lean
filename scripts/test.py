@@ -20,7 +20,8 @@ modes = ("original", "shadow", "blood")
 # Programs that rely on opaque or stuck terms, which the machine leaves to the kernel.
 stuck = {"InvalidStuckCast", "InvalidStuckNatBool", "InvalidStuckOpaque", "InvalidStuckPropext"}
 partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque", "QuotCast", "RawRec",
-                   "Structures", "Stuck", "WellFounded", "InvalidCasts"}
+                   "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
+                   "Declines", "DeepTerms"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):

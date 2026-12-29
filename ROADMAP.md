@@ -7,12 +7,16 @@
 - [x] Evaluate closed Nat and Bool computations with one abstract machine. It
       replaces the earlier separate paths for arithmetic, folds, lists and shifts.
 - [x] Compare modes with official Lean on valid, invalid and random programs.
+- [x] Decide casts by conversion or by comparing values, for every inductive
+      proposition with rule K.
+- [x] Review the machine for wrong results, hangs and wrong rejections, and keep
+      the findings as tests.
 - [x] Test injected wrong results and traps.
 
 ## Next
 
 - [ ] Measure large proofs against official Lean and commit `1459aa2`.
-- [ ] Support `HEq.rec`, `True.rec` and other uses of rule K if real proofs need them.
+- [ ] Recursion on accessibility proofs that cannot be erased, and string order.
 - [ ] Study terms with free variables, where Lean's own reduction still runs.
 
 Extending the machine to general conversion or type inference would need its own

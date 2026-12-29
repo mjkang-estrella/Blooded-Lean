@@ -17,7 +17,9 @@ The [patch](../patches/lean-4.33.1.patch) calls the machine in two places.
 Any type may occur inside the computation: lists, structures, functions,
 subtypes, mutual and nested inductive types, quotients. The final value must be
 a Nat literal or a constructor without arguments of a type without parameters.
-Otherwise the machine declines and Lean's own reduction runs.
+Otherwise the machine declines and Lean's own reduction runs. It also declines
+everything if `Nat` and `Bool` are not declared as in Lean's prelude, or if
+`LEAN_NAT_MAX_SIZE` is set below its default.
 
 ## From expressions to code
 
@@ -25,7 +27,8 @@ The [compiler](../bridge/translate.inc) works on demand, one constant or closed
 subterm at a time.
 
 - Beta, let, projection and matches on known constructors disappear during
-  translation. Small definitions are inlined.
+  translation. Small definitions are inlined. A local function with several uses
+  is expanded up to 64 times per unit and becomes a closure after that.
 - A recursor becomes a local recursive function over its major premise.
   Lambdas shared by all step functions become extra parameters. A fold with an
   accumulator is a loop without closures.
@@ -34,12 +37,17 @@ subterm at a time.
   are used, the compiler loops over the value alone.
 - Types and proofs are erased. A term that needs one after all, such as a
   recursion on an accessibility proof, reaches an erased word and declines.
-- `Eq.rec` is a no-op if both sides are the same term, or if both evaluate to
-  the same literal or constructor. Lean's rule K has the same condition up to
-  its more general conversion test. Everything else declines.
+- `Eq.rec` and the recursors of other propositions with rule K are no-ops if the
+  type of the major premise agrees with the type of the only constructor. A
+  [conversion test](../bridge/convert.inc) during translation decides most casts,
+  such as those between `Fin (n + 1)` and `Fin (Nat.succ n)`. If it needs the
+  shape of a variable, the code evaluates that variable first. What remains is
+  compared at run time: numbers and constructors agree if all their fields do.
+  Types and functions never agree there. Everything else declines.
 - `(x >>> k) &&& m` reads a few bits without building the shifted number.
-  Products and powers under `% m` are reduced early. The exponent bound keeps
-  the exact value below Lean's size limit for numerals.
+  Products and powers under `% m` are reduced early. Bounds on the exponents and
+  the number of factors keep the exact value below Lean's size limit for numerals.
+- Blocks of code with the same content exist only once.
 
 ## Evaluation
 
@@ -55,15 +63,23 @@ results of 256 digits or more to an area that the collector never moves.
 
 Lean caches the normal form of every closed term, and proofs depend on it.
 Without sharing, a naive Fibonacci function takes exponential time. The machine
-keeps a table of earlier calls. Call sites that never hit stop using it, cheap
-calls are not recorded, and entries without hits are dropped first when memory
-grows.
+keeps a table of earlier calls. Its keys describe the arguments up to a small
+depth, including suspended ones, and a finished call is also recorded in the more
+evaluated form that its arguments have by then. Call sites that rarely hit pause,
+cheap calls are not recorded, and entries without hits are dropped first when
+memory grows.
 
 ## Limits
 
 A run returns to C++ after at most 65,536 instructions to check for
-cancellation, stack space and heartbeats. Sixteen instructions cost one
-heartbeat. The heap is limited to 512 MiB per type checker plus the numbers in
-the separate area. Exceeding a limit declines. The kernel then
-starts from the original term. A checker that wasted too much work on declined
-terms stops using the machine.
+cancellation, stack space and heartbeats. The heap is limited to 512 MiB per type
+checker plus the numbers in the separate area. Exceeding a limit declines, and
+the kernel then starts from the original term with the heartbeats it had before.
+A successful run costs one heartbeat per sixteen instructions. Translation and
+collections count as instructions according to the time they take.
+
+After a decline the machine turns everything under evaluation back into
+suspensions, so finished work stays available to the next term. If a collection
+has already dropped the contents of such a suspension, all values except numbers
+below 2⁶³ and constructors without fields are forgotten. A checker that wasted
+too much work on declined terms stops using the machine.
