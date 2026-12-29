@@ -123,10 +123,10 @@ struct Buffers { Space heap, spare, stack, memo; std::vector<Word> code, glob; }
 static thread_local Buffers pool;
 
 constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13, max_stack = 1 << 24;
-constexpr size_t retained = 1 << 20, state_words = 28;
+constexpr size_t retained = 1 << 20, state_words = 32;
 // Table of shared calls, see machine.blood: counters, then entries of four words.
 constexpr size_t memo_sites = 2 * 4096, first_memo = 4 << 12, max_memo = 4 << 18;
-constexpr Word chunk = 1 << 16, max_time = 1ULL << 38;
+constexpr Word chunk = 1 << 16, max_time = 1ULL << 38, cast_time = 1 << 24;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
 constexpr Word steps_per_node = 128;     // of translation, by time
 
@@ -810,7 +810,7 @@ struct Machine {
     // Forget all values but atoms. The others may refer to suspensions that
     // were interrupted.
     void forget() {
-        st[3] = 0; st[4] = 1; st[5] = 0; st[13] = 0; st[16] = 0;
+        st[3] = 0; st[4] = 1; st[5] = 0; st[13] = 0; st[16] = 0; st[30] = 0;
         if (!arena.blocks.empty()) arena.clear();
         clear_memo();
         for (size_t g = 0; g < glob.size(); g += 4) {
@@ -879,7 +879,7 @@ struct Machine {
         auto heartbeats = [&, start = aside] { return (st[6] - begin - (aside - start)) / steps_per_heartbeat; };
         unsigned g;
         try { g = global(e); } catch (Unsupported &) { return none_expr(); }
-        st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0;
+        st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0; st[28] = 0;
         while (true) {
             intact = false;
             check_system("blooded: machine", true);
@@ -895,6 +895,8 @@ struct Machine {
                 return r;
             }
             if (st[6] - begin > max_time) { reason = "step limit"; return none_expr(); }
+            // Lean may see that two terms agree without computing them.
+            if (st[28] && st[6] > st[28] + cast_time + (st[28] - begin) / 2) { reason = "long comparison"; return none_expr(); }
             if (limit && heartbeats() > *limit) { reason = "heartbeats"; return none_expr(); }
             if (status == 2) continue;
             if (status == 3) {

@@ -22,7 +22,7 @@ stuck = {"InvalidStuckCast", "InvalidStuckNatBool", "InvalidStuckOpaque", "Inval
 partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque", "QuotCast", "RawRec",
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
                    "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
-                   "InvalidKnownShape"}
+                   "InvalidKnownShape", "CastCost", "InvalidCastScope"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):

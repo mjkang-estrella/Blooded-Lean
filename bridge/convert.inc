@@ -157,9 +157,18 @@ bool Compiler::convertible(Block & b, Val v, Val w) {
     }
 }
 
+// Terms often repeat a cast. The answer only depends on the block if something
+// is known about variables there.
+bool Compiler::decide(Block & b, Val const & v, Val const & w) {
+    if (refined) return convertible(b, v, w);
+    auto known = decided.insert({Question{v.e.raw(), v.env, v.bind, w.e.raw(), w.env, w.bind}, {false, v.e, w.e}});
+    if (known.second) known.first->second.agree = convertible(b, v, w); // false if this runs out of steps
+    return known.first->second.agree;
+}
+
 // Reduce a conversion to equations between values that the machine can check.
 bool Compiler::obligations(Block & b, Val const & v, Val const & w, std::vector<std::pair<Val, Val>> & open) {
-    if (convertible(b, v, w)) return true;
+    if (decide(b, v, w)) return true;
     std::vector<Val> xs, ys;
     Head h = view(b, v, xs), k = view(b, w, ys);
     auto rigid = [](Head const & t) { return t.kind == Kind::Ctor || (t.kind == Kind::Global && t.info->kind == Constant_::Other); };
@@ -180,9 +189,10 @@ template<typename F> bool Compiler::probe(F const & f) {
     if (conversion) return f();
     auto before = std::make_pair(fuel, inlines);
     unsigned start = conversion = std::min(400u, conversions);
+    unsigned long work = spent;
     bool r = false;
     try { r = f(); } catch (Unsupported &) {}
-    conversions -= start - conversion;
+    conversions -= std::min<unsigned long>(conversions, start - conversion + (spent - work) / 32);
     conversion = 0;
     std::tie(fuel, inlines) = before;
     return r;
@@ -235,9 +245,9 @@ bool Compiler::returns(Block & b, Recursor const & r, std::vector<Val> const & a
 }
 
 // Rule K for a recursor whose only constructor has no fields. The major
-// premise has the type of the constructor if the indices agree. Without a list
+// premise has the type of the constructor if the indices agree. Without a place
 // for open equations the answer is definite.
-bool Compiler::reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open) {
+bool Compiler::reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, Open * open) {
     int env = -1;
     for (unsigned i = 0; i < r.params; ++i) env = extend(env, args[args.size() - 1 - i]);
     for (unsigned i = 0; i < r.indices; ++i) {
@@ -251,7 +261,12 @@ bool Compiler::reflexive(Block & b, Recursor const & r, expr const & rec, std::v
         }
         Val x = closure(target, env), y = args[args.size() - 1 - (r.major - r.indices + i)];
         if (is_junk(x) || is_junk(y)) return false;
-        if (!(x == y) && !probe([&] { return open ? obligations(b, x, y, *open) : convertible(b, x, y); })) return false;
+        if (x == y) continue;
+        // The answers of a conversion test must hold everywhere.
+        if (!conversion && std::any_of(equations.rbegin(), equations.rend(), [&](Equation const & q) {
+            return q.left == x && q.right == y && within(&b, q.region); })) continue;
+        if (!probe([&] { return open ? obligations(b, x, y, open->values) : decide(b, x, y); })) return false;
+        if (open) open->indices.push_back({x, y, &b});
     }
     return true;
 }

@@ -158,6 +158,7 @@ struct Compiler {
     unsigned fuel = 60000, inlines = 1500;
     unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
     unsigned long spent = 0;
+    mutable unsigned walked = 0; // nodes of terms and environments passed by cheap searches
     // Local functions with several uses. They are expanded until the unit has
     // grown by a number of copies, and become closures after that.
     std::map<std::pair<object *, int>, int> functions;
@@ -165,6 +166,15 @@ struct Compiler {
     // Bindings of calls that have an operand somewhere, by term and environment.
     struct CallHash { size_t operator()(std::pair<int, expr> const & k) const { return hash(k.second) * 31 + k.first; } };
     std::unordered_map<std::pair<int, expr>, int, CallHash> calls;
+    // Answers of the conversion test, and the number of variables with a known shape.
+    using Question = std::tuple<object *, int, int, object *, int, int>;
+    struct Answer { bool agree; expr left, right; }; // keeps the terms alive
+    std::map<Question, Answer> decided;
+    // Indices of casts that agreed when the code of a block got this far.
+    struct Equation { Val left, right; Block const * region; };
+    std::vector<Equation> equations;
+    struct Open { std::vector<std::pair<Val, Val>> values; std::vector<Equation> indices; };
+    unsigned refined = 0;
     explicit Compiler(Machine & m): m(m) {}
 
     enum class Mode { Lazy, Strict, Tail, Peek };
@@ -173,13 +183,17 @@ struct Compiler {
 
     void spend() {
         ++spent;
-        if (fuel-- == 0) throw Unsupported();
+        unsigned cost = 1 + walked / 512;
+        walked %= 512;
+        if (fuel < cost) { fuel = 0; throw Unsupported(); }
+        fuel -= cost;
         check_system("blooded: compile", true);
     }
 
     // Environments and bindings.
     int extend(int env, Val const & v) { envs.push_back({v, env, fragile(v)}); return envs.size() - 1; }
     Val const & lookup(int env, unsigned i) const {
+        walked += i;
         while (env >= 0 && i) { env = envs[env].parent; --i; }
         if (env < 0) throw Unsupported();
         return envs[env].value;
@@ -253,8 +267,14 @@ struct Compiler {
     }
     // A local definition that only mentions closed terms is closed itself and
     // gets a global. Long list literals consist of such definitions.
-    Val ground(Val const & v) const {
+    Val ground(Val const & v) {
         if (v.bind >= 0 || v.env < 0 || !is_app(v.e) && !is_let(v.e)) return v;
+        unsigned budget = 100;
+        if (mentions_open(v.e, 0, v.env, budget)) return v;
+        if (budget) return {-1, replace(v.e, [&](expr const & t, unsigned offset) {
+            if (get_loose_bvar_range(t) <= offset) return some_expr(t);
+            return is_bvar(t) ? some_expr(lookup(v.env, bvar_idx(t).get_small_value() - offset).e) : none_expr();
+        }), -1};
         std::vector<expr> values;
         unsigned range = get_loose_bvar_range(v.e);
         int env = v.env;
@@ -268,8 +288,26 @@ struct Compiler {
         }
         return {-1, instantiate(v.e, values.size(), values.data()), -1};
     }
+    // Quick answer for terms with a long environment.
+    bool mentions_open(expr const & e, unsigned offset, int env, unsigned & budget) const {
+        if (get_loose_bvar_range(e) <= offset || budget == 0) return false;
+        --budget;
+        switch (e.kind()) {
+        case expr_kind::BVar: {
+            Val const & v = lookup(env, bvar_idx(e).get_small_value() - offset);
+            return v.bind >= 0 || v.env >= 0 || is_junk(v);
+        }
+        case expr_kind::App: return mentions_open(app_arg(e), offset, env, budget) || mentions_open(app_fn(e), offset, env, budget);
+        case expr_kind::Lambda: return mentions_open(binding_body(e), offset + 1, env, budget);
+        case expr_kind::Let: return mentions_open(let_value(e), offset, env, budget) || mentions_open(let_body(e), offset + 1, env, budget);
+        case expr_kind::MData: return mentions_open(mdata_expr(e), offset, env, budget);
+        case expr_kind::Proj: return mentions_open(proj_expr(e), offset, env, budget);
+        default: return false;
+        }
+    }
     Val bind(Block & b, Val const & v, expr const & body, unsigned index = 0) {
         unsigned budget = 400, n = occurrences(body, index, budget);
+        walked += 400 - budget;
         if (n == 0) return junk();
         return delay(b, v, n == 1);
     }
@@ -352,11 +390,12 @@ struct Compiler {
     Head view(Block & b, Val v, std::vector<Val> & args);
     Offset offset(Block & b, Val v);
     bool convertible(Block & b, Val v, Val w);
+    bool decide(Block & b, Val const & v, Val const & w);
     template<typename F> bool probe(F const & f);
     std::optional<int> opaque_scrutinee(Block & b, Val v, expr & maker);
     bool returns(Block & b, Recursor const & r, std::vector<Val> const & args, name const & type);
     bool obligations(Block & b, Val const & v, Val const & w, std::vector<std::pair<Val, Val>> & open);
-    bool reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open = nullptr);
+    bool reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, Open * open = nullptr);
 
     bool match_loop(Block & b, name const & rec, std::vector<Val> const & minors, int & self) const {
         for (auto it = loops.rbegin(); it != loops.rend(); ++it) {
@@ -376,7 +415,10 @@ struct Compiler {
     Operand strict(Block & b, Val const & v);
     Operand force(Block & b, Operand const & o);
     Operand prim(Block & b, int op, Val const & x, Val const & y);
-    Operand residue(Block & b, Val const & v, Operand const & m, unsigned & budget, bool powers = true);
+    // Sums, products and powers of evaluated numbers.
+    struct Term { int op; Operand value; std::vector<Term> parts; };
+    Term leaves(Block & b, Val const & v, unsigned & budget, bool powers);
+    Operand residue(Block & b, Term const & t, Operand const & m);
     Operand atom(Block & b, Val const & v);
     bool cheap(Block & b, Val const & v, unsigned depth);
     bool partial(Block & b, Val const & v, int & self);
@@ -388,6 +430,7 @@ struct Compiler {
     void name_call(Block & b, Val const & v, Operand const & o) {
         calls[{v.env, v.e}] = runtime(b, o);
     }
+    void hoist(Block & b, Val const & v, unsigned depth = 0);
     std::vector<Operand> operands(Block & b, Constant_ const * info, std::vector<Val> const & args);
     Operand close(Block & b, Block & child);
     void close_suspensions(Block & b, size_t from) {

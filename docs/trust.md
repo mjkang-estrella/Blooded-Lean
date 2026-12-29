@@ -33,7 +33,8 @@ constant. The points that need care are listed here.
   premise are convertible to those of the constructor. The test during
   translation follows a subset of Lean's conversion rules and treats a forgotten
   type as different from everything, itself included. The comparison at run time
-  requires equal numbers and constructors in all fields.
+  requires equal numbers and constructors in all fields. A comparison that
+  succeeded is reused only by code that runs after it with the same variables.
 - **Types of proofs.** The machine takes the indices of a cast from the recursor,
   while Lean infers them from the type of the proof. It also skips proofs and
   type parameters inside of two constructors that it compares. All of these are

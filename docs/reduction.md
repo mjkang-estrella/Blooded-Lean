@@ -43,7 +43,10 @@ subterm at a time.
   such as those between `Fin (n + 1)` and `Fin (Nat.succ n)`. If it needs the
   shape of a variable, the code evaluates that variable first. What remains is
   compared at run time: numbers and constructors agree if all their fields do.
-  Types and functions never agree there. Everything else declines.
+  Types and functions never agree there. Everything else declines. Lean may see
+  that two terms agree without computing them, so such a comparison gets a limited
+  number of steps. Code that runs after a comparison relies on its result and does
+  not repeat it.
 - `(x >>> k) &&& m` reads a few bits without building the shifted number.
   Products and powers under `% m` are reduced early. Bounds on the exponents and
   the number of factors keep the exact value below Lean's size limit for numerals.

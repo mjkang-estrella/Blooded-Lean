@@ -72,7 +72,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::App: args.push_back(sub(app_arg(e))); v = sub(app_fn(e)); continue;
         case expr_kind::Lambda: {
             if (args.empty()) return {Kind::Lambda, {-1, e, v.env}};
-            if (!functions.empty()) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
+            if (!functions.empty() && !conversion) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
             Val a = args.back();
             args.pop_back();
             int env = extend(v.env, bind(b, a, binding_body(e)));
@@ -245,9 +245,9 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
             // creates, but not for code that a surrounding block runs earlier.
             std::vector<std::pair<int, Binding>> known;
             struct Restore {
-                Compiler & c; std::vector<std::pair<int, Binding>> & known;
-                ~Restore() { while (!known.empty()) { c.bindings[known.back().first] = known.back().second; known.pop_back(); } }
-            } restore{*this, known};
+                Compiler & c; std::vector<std::pair<int, Binding>> & known; size_t equations;
+                ~Restore() { c.equations.resize(equations, {{}, {}, nullptr}); c.refined -= known.size(); while (!known.empty()) { c.bindings[known.back().first] = known.back().second; known.pop_back(); } }
+            } restore{*this, known, equations.size()};
             bool agree = false;
             while (!(agree = reflexive(b, r, h.val.e, args)) && known.size() < 8) {
                 expr maker;
@@ -265,22 +265,27 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
                 }
                 Val shape = structure(b, maker, info.params, fields);
                 known.push_back({*id, bindings[*id]});
+                ++refined;
                 bindings[*id].shape = shape.bind;
                 bindings[*id].region = &b;
             }
             // Otherwise compare the values of the indices, as far as the machine
             // can. Then the major premise has the type of the constructor.
             if (!agree) {
-                std::vector<std::pair<Val, Val>> open;
+                Open open;
                 if (!reflexive(b, r, h.val.e, args, &open)) { b.emit(Stuck); return; }
-                for (auto const & pair : open) {
-                    Operand x = strict(b, pair.first), y = strict(b, pair.second);
+                for (auto const & pair : open.values) {
+                    // Their evaluation counts as part of the comparison.
+                    auto side = [&](Val const & v) { return cheap(b, v, 0) && v.env >= 0 ? strict(b, v) : atom(b, v); };
+                    Operand x = side(pair.first), y = side(pair.second);
                     size_t start = b.code.size();
                     b.emit(Same); b.operand(x); b.operand(y);
                     b.suspensions.push_back({b.code.size(), start, 0, b.next});
                     b.peak = std::max(b.peak, b.next + 1);
                     b.emit(0);
                 }
+                // The same cast often follows again.
+                if (equations.size() < 16) equations.insert(equations.end(), open.indices.begin(), open.indices.end());
             }
             return tail(b, arg(r.params + r.motives), rest);
         }
@@ -508,6 +513,25 @@ Operand Compiler::force(Block & b, Operand const & o) {
     return local_operand(dst, true);
 }
 
+// Name the delayed values with several uses before code that returns to this
+// block. What that code names is lost, and the next use would start over.
+void Compiler::hoist(Block & b, Val const & v, unsigned depth) {
+    if (v.bind >= 0) {
+        Binding x = bindings[v.bind];
+        if (!x.delayed || x.owner != &b || has_operand(b, v.bind)) return;
+        if (x.data) hoist(b, x.value, depth + 1);
+        else if (!x.once) fetch(b, v.bind);
+        return;
+    }
+    if (depth > 2) return;
+    unsigned range = v.env < 0 ? 0 : get_loose_bvar_range(v.e);
+    if (range > 40) return;
+    for (int env = v.env; range > 0 && env >= 0; --range, env = envs[env].parent) {
+        spend();
+        if (has_loose_bvar(v.e, get_loose_bvar_range(v.e) - range)) hoist(b, Val(envs[env].value), depth + 1);
+    }
+}
+
 Operand Compiler::strict(Block & b, Val const & v) {
     spend();
     if (v.bind >= 0) {
@@ -542,6 +566,8 @@ Operand Compiler::strict(Block & b, Val const & v) {
         return force(b, {Operand::Const, false, global_word(m.global(v.e))});
     if (h.kind == Kind::Prim)
         return prim(b, h.info->op, args.back(), h.info->op == Succ ? junk() : args[0]);
+    hoist(b, h.val);
+    for (auto const & a : args) hoist(b, a);
     unsigned dst = b.next;
     size_t index = b.suspensions.size();
     b.emit(Push);
@@ -587,12 +613,10 @@ Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
     Operand a, c;
     if (op == Mod && g_nat_max_size >= LEAN_NAT_MAX_SIZE_DEFAULT) {
         // Like Lean, reach a stuck dividend before evaluating the divisor.
-        std::vector<Val> inner;
-        Head h = expose(b, x, inner, Mode::Peek);
-        if (h.kind != Kind::Prim) a = strict(b, x);
         unsigned budget = 32;
+        Term t = leaves(b, x, budget, true);
         c = strict(b, y);
-        if (h.kind == Kind::Prim) a = residue(b, x, c, budget);
+        a = residue(b, t, c);
     } else {
         a = strict(b, x);
         c = strict(b, y);
@@ -614,23 +638,30 @@ Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
 // The exact value must stay within Lean's size limit, or Lean would refuse it.
 // Exponents are bounded and a power never occurs inside the base of another
 // one, so all factors together have less than 32 * 63 * 2^16 bits.
-Operand Compiler::residue(Block & b, Val const & v, Operand const & m, unsigned & budget, bool powers) {
+Compiler::Term Compiler::leaves(Block & b, Val const & v, unsigned & budget, bool powers) {
     std::vector<Val> args;
     Head h = expose(b, v, args, Mode::Peek);
     if (h.kind != Kind::Prim || (h.info->op != Mul && h.info->op != Pow && h.info->op != Add) || budget == 0 ||
-        (h.info->op == Pow && !powers)) return strict(b, v);
+        (h.info->op == Pow && !powers)) return {None, strict(b, v), {}};
     --budget;
-    int op = h.info->op;
-    Operand x = residue(b, args[1], m, budget, powers && op != Pow), y = op == Pow ? strict(b, args[0]) : residue(b, args[0], m, budget, powers);
+    Term r{h.info->op, {}, {}};
+    r.parts.push_back(leaves(b, args[1], budget, powers && r.op != Pow));
+    r.parts.push_back(r.op == Pow ? Term{None, strict(b, args[0]), {}} : leaves(b, args[0], budget, powers));
+    return r;
+}
+
+Operand Compiler::residue(Block & b, Term const & t, Operand const & m) {
+    if (t.op == None) return t.value;
+    Operand x = residue(b, t.parts[0], m), y = residue(b, t.parts[1], m);
     unsigned dst = b.next;
     size_t next = 0;
-    if (op != Add) {
-        b.emit(ResidueOp); b.target(dst); b.emit(op); b.operand(x); b.operand(y); b.operand(m);
+    if (t.op != Add) {
+        b.emit(ResidueOp); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y); b.operand(m);
         next = b.code.size();
         b.label(0);
     }
-    b.emit(Op); b.target(dst); b.emit(op); b.operand(x); b.operand(y);
-    if (op != Add) b.code[next] = b.code.size();
+    b.emit(Op); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y);
+    if (t.op != Add) b.code[next] = b.code.size();
     b.fresh();
     return local_operand(dst, true);
 }
