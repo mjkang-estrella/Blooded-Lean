@@ -9,7 +9,9 @@ using Word = uint64_t;
 struct Unsupported {};
 struct Unsplittable {}; // see Compiler::split
 
-constexpr Word erased = (1 << 3) | 2; // global 1 is never evaluated
+// Globals 0 and 1 are never evaluated. Proofs in a constructor get their own
+// word because they do not matter when two values are compared.
+constexpr Word proof = 2, erased = (1 << 3) | 2;
 constexpr Word immediate(size_t n) { return (static_cast<Word>(n) << 1) | 1; }
 constexpr Word global_word(unsigned g) { return (static_cast<Word>(g) << 3) | 2; }
 enum GlobalKind : Word { Pending, Function, Constant, Evaluated, Constructor, Busy, Unavailable, Nullary };
@@ -22,7 +24,8 @@ struct ExprHash { size_t operator()(expr const & e) const { return hash(e); } };
 
 struct Recursor {
     unsigned params, motives, minors, indices, major;
-    bool k, nat, equality;
+    bool k, nat;
+    std::vector<expr> targets; // for rule K: indices of the constructor in terms of the parameters
     struct Rule { unsigned fields, recursive, minor; expr rhs; };
     std::vector<Rule> rules; // in constructor order, minor = step function index
 };
@@ -32,8 +35,13 @@ struct Constant_ {
     int op = None;
     unsigned arity = 0, params = 0, fields = 0, index = 0;
     bool inlined = false;
+    unsigned height = 0; // definitions with a larger one unfold first
     expr value;
-    std::vector<bool> erase; // arguments that are types or proofs
+    names lparams;
+    std::vector<std::pair<levels, expr>> instances; // value at particular universe levels
+    enum Use : char { Needed, Type, Proof };
+    std::vector<char> use; // arguments that are types or proofs are erased
+    char use_of(size_t i) const { return i < use.size() ? use[i] : Needed; }
     std::unique_ptr<Recursor> rec;
 };
 
@@ -62,6 +70,8 @@ struct Operand {
     bool evaluated = false;
     Word word = erased;
 };
+
+inline Operand erased_operand(char use) { return {Operand::Const, false, use == Constant_::Proof ? proof : erased}; }
 
 struct Block {
     Block * parent;
@@ -122,6 +132,7 @@ static int nat_op(name const & n) {
 }
 
 struct Machine;
+struct Offset;
 struct Compiler {
     Machine & m;
     std::vector<EnvNode> envs;
@@ -130,6 +141,7 @@ struct Compiler {
     std::vector<Loop> loops;
     unsigned failures = 0; // split loops given up
     unsigned fuel = 60000, inlines = 1500;
+    unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
     explicit Compiler(Machine & m): m(m) {}
 
     enum class Mode { Lazy, Strict, Tail, Peek };
@@ -169,7 +181,9 @@ struct Compiler {
         return id;
     }
     static Val variable(int id) { return {id, expr(), -1}; }
-    static Val junk() { return {-1, mk_Prop(), -1}; }
+    // A type that was forgotten. It is a sort, so it is erased like other types.
+    static Val junk() { return {-1, *unknown_type, -1}; }
+    static bool is_junk(Val const & v) { return v.bind < 0 && is_eqp(v.e, *unknown_type); }
 
     // Occurrences of a variable, saturated at 2.
     unsigned occurrences(expr const & e, unsigned i, unsigned & budget) {
@@ -209,6 +223,23 @@ struct Compiler {
             Val w = envs[env].value;
             if (w.bind >= 0 || depth < 32) share(w, depth + 1);
         }
+    }
+    // A local definition that only mentions closed terms is closed itself and
+    // gets a global. Long list literals consist of such definitions.
+    Val ground(Val const & v) const {
+        if (v.bind >= 0 || v.env < 0 || !is_app(v.e) && !is_let(v.e)) return v;
+        std::vector<expr> values;
+        unsigned range = get_loose_bvar_range(v.e);
+        int env = v.env;
+        for (unsigned i = 0; i < range; ++i, env = envs[env].parent) {
+            if (env < 0) return v;
+            Val const & w = envs[env].value;
+            if (w.bind >= 0 || w.env >= 0 || is_junk(w)) {
+                if (has_loose_bvar(v.e, i)) return v;
+                values.push_back(*unknown_type);
+            } else values.push_back(w.e);
+        }
+        return {-1, instantiate(v.e, values.size(), values.data()), -1};
     }
     Val bind(Block & b, Val const & v, expr const & body, unsigned index = 0) {
         unsigned budget = 400, n = occurrences(body, index, budget);
@@ -272,6 +303,13 @@ struct Compiler {
     // Reduce the head as far as useful without evaluating at run time.
     // Pending arguments are in reverse order.
     Head expose(Block & b, Val v, std::vector<Val> & args, Mode mode);
+    // Conversion, see convert.inc.
+    Head view(Block & b, Val v, std::vector<Val> & args);
+    Offset offset(Block & b, Val v);
+    bool convertible(Block & b, Val v, Val w);
+    bool obligations(Block & b, Val const & v, Val const & w, std::vector<std::pair<Val, Val>> & open);
+    bool reflexive(Block & b, Recursor const & r, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open = nullptr);
+
     bool match_loop(Block & b, name const & rec, std::vector<Val> const & minors, int & self) const {
         for (auto it = loops.rbegin(); it != loops.rend(); ++it) {
             if (it->rec != rec || !(it->minors == minors)) continue;

@@ -6,11 +6,13 @@ using blooded::stats;
 using blooded::count;
 static name * bool_false = nullptr;
 static name * of_nat = nullptr;
+static expr * unknown_type = nullptr;
 
 #include "compile.inc"
 
-static bool parse_debug() { return std::getenv("BLOODED_DEBUG") != nullptr; }
-static const bool debug = parse_debug();
+// 1 explains declined terms, 2 also prints them.
+static int parse_debug() { char const * s = std::getenv("BLOODED_DEBUG"); return s ? std::max(1, std::atoi(s)) : 0; }
+static const int debug = parse_debug();
 
 // Long numbers live outside the moving heap, in address space that is reserved
 // once and filled from the bottom. A collection leaves gaps between live blocks
@@ -147,25 +149,25 @@ struct Machine {
     }
     // Arguments that are types, type families or proofs cannot influence the
     // value. If one is demanded anyway, for instance by Acc.rec, the run declines.
-    std::vector<bool> irrelevant(expr const & type) {
-        std::vector<bool> r;
+    std::vector<char> irrelevant(expr const & type) {
+        std::vector<char> r;
         std::vector<expr const *> context;
         for (expr const * t = &type; is_pi(*t); t = &binding_body(*t)) {
             expr const & domain = binding_domain(*t);
             unsigned depth = 0;
             expr const * c = &domain;
             while (is_pi(*c)) { ++depth; c = &binding_body(*c); }
-            bool erase = is_sort(*c);
+            char use = is_sort(*c) ? Constant_::Type : Constant_::Needed;
             expr const & h = get_app_fn(*c);
-            if (is_constant(h)) erase = is_prop_valued(const_name(h));
+            if (is_constant(h) && is_prop_valued(const_name(h))) use = Constant_::Proof;
             else if (is_bvar(h) && bvar_idx(h).is_small()) {
                 size_t i = bvar_idx(h).get_small_value();
                 if (i >= depth && i - depth < context.size()) {
                     expr const & s = codomain(*context[context.size() - 1 - (i - depth)]);
-                    erase = is_sort(s) && is_zero(sort_level(s));
+                    if (is_sort(s) && is_zero(sort_level(s))) use = Constant_::Proof;
                 }
             }
-            r.push_back(erase);
+            r.push_back(use);
             context.push_back(&domain);
         }
         return r;
@@ -203,8 +205,18 @@ struct Machine {
         r->indices = v.get_nindices(); r->major = v.get_major_idx(); r->k = v.is_k();
         name const & induct = v.get_major_induct();
         r->nat = induct == name("Nat");
-        r->equality = induct == name("Eq") && r->k && r->params == 2 && r->motives == 1 && r->minors == 1 && r->indices == 1;
         if (r->major > 200) return nullptr;
+        if (r->k) {
+            // Not all inductive propositions with rule K are equalities.
+            if (r->motives != 1 || r->minors != 1 || length(v.get_rules()) != 1) return nullptr;
+            auto c = env.find(head(v.get_rules()).get_cnstr());
+            if (!c || !c->is_constructor() || c->to_constructor_val().get_nfields() != 0) return nullptr;
+            expr const * t = &c->get_type();
+            for (unsigned i = 0; i < r->params; ++i, t = &binding_body(*t)) if (!is_pi(*t)) return nullptr;
+            if (get_app_num_args(*t) != r->params + r->indices) return nullptr;
+            r->targets.resize(r->indices);
+            for (unsigned i = r->indices; i-- > 0; t = &app_fn(*t)) r->targets[i] = app_arg(*t);
+        }
         for (recursor_rule const & rule : v.get_rules()) {
             auto c = env.find(rule.get_cnstr());
             if (!c || !c->is_constructor() || c->to_constructor_val().get_cidx() != r->rules.size()) return nullptr;
@@ -233,11 +245,13 @@ struct Machine {
         auto info = env.find(n);
         if (info && !info->is_unsafe()) {
             c.op = nat_op(n);
-            c.erase = irrelevant(info->get_type());
+            c.use = irrelevant(info->get_type());
             if (info->is_definition()) {
                 if (info->to_definition_val().get_safety() == definition_safety::safe) {
                     c.kind = Constant_::Definition;
                     c.value = info->to_definition_val().get_value();
+                    c.lparams = info->get_lparams();
+                    c.height = info->get_hints().is_regular() ? info->get_hints().get_height() : info->get_hints().is_abbrev() ? ~0u : 0;
                     c.arity = lambdas(c.value);
                     bool abbreviation = info->get_hints().is_abbrev();
                     unsigned budget = abbreviation ? 300 : 40;
@@ -258,6 +272,16 @@ struct Machine {
             }
         }
         return constants.emplace(n, std::move(c)).first->second;
+    }
+    // The value of a definition at the levels of this occurrence.
+    expr instance(Constant_ const & c, expr const & occurrence) {
+        if (is_nil(c.lparams)) return c.value;
+        levels const & ls = const_levels(occurrence);
+        auto & known = const_cast<Constant_ &>(c).instances;
+        for (auto const & i : known) if (i.first == ls) return i.second;
+        if (length(ls) != length(c.lparams)) throw Unsupported();
+        known.push_back({ls, instantiate_lparams(c.value, c.lparams, ls)});
+        return known.back().second;
     }
     unsigned global(name const & n) {
         auto it = names.find(n);
@@ -562,6 +586,29 @@ struct Machine {
         return some_expr(sources[g]);
     }
 
+    // Print where a run got stuck.
+    void describe(Word w) const {
+        if ((w & 7) == 4) w = regs[w >> 3];
+        for (int i = 0; i < 100 && (w & 7) == 0 && (heap[w >> 3] & 15) == 7; ++i) w = heap[(w >> 3) + 1];
+        if (w & 1) std::cerr << (w >> 1);
+        else if (w == proof || w == erased) std::cerr << (w == proof ? "<proof>" : "<type>");
+        else if ((w & 7) == 0) std::cerr << "<object " << (heap[w >> 3] & 0xffffffff) << ">";
+        else if ((w & 7) == 2) {
+            expr const & e = sources[w >> 3];
+            if (e.raw() == expr().raw()) std::cerr << "<anonymous>"; else std::cerr << (debug > 1 ? e : get_app_fn(e));
+            std::cerr << " (kind " << glob[4 * (w >> 3)] << ")";
+        }
+        else std::cerr << "<literal>";
+    }
+    void explain() const {
+        std::cerr << "machine: stuck ";
+        if (st[0] == 1) { std::cerr << "on "; describe(st[2]); }
+        else if (st[0] == 0 && code[st[1]] == Same) {
+            std::cerr << "at a cast from "; describe(code[st[1] + 1]); std::cerr << " to "; describe(code[st[1] + 2]);
+        } else if (st[0] == 0 && code[st[1]] == Stuck) std::cerr << "at unsupported code";
+        std::cerr << "\n";
+    }
+
     optional<expr> run(expr const & e) {
         if (credit <= 0) return none_expr();
         if (!blooded::ready()) { count(stats.traps); return none_expr(); }
@@ -599,7 +646,7 @@ struct Machine {
             } else if (status == 6) {
                 if (!large_operation()) { reason = "large operation"; break; }
             } else {
-                if (debug) std::cerr << "machine: stuck at mode=" << st[0] << " pc=" << st[1] << "\n";
+                if (debug) explain();
                 break;
             }
         }
@@ -609,7 +656,11 @@ struct Machine {
         else {
             credit -= spent + 1000;
             count(stats.declined, 1);
-            if (debug) std::cerr << "machine: declined (" << reason << ") " << e << "\n";
+            if (debug) {
+                std::cerr << "machine: declined (" << reason << ") ";
+                if (debug > 1) std::cerr << e; else std::cerr << get_app_fn(e);
+                std::cerr << "\n";
+            }
         }
         return r;
     }

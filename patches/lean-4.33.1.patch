@@ -191,7 +191,7 @@
  }
  
  inline static expr * new_persistent_expr_const(name const & n) {
-@@ -1321,6 +1361,10 @@
+@@ -1321,6 +1361,12 @@
      mark_persistent(g_kernel_fresh->raw());
      g_bool_true    = new name{"Bool", "true"};
      mark_persistent(g_bool_true->raw());
@@ -199,15 +199,18 @@
 +    mark_persistent(machine::bool_false->raw());
 +    machine::of_nat = new name{"OfNat", "ofNat"};
 +    mark_persistent(machine::of_nat->raw());
++    machine::unknown_type = new expr(mk_sort(mk_univ_param(name("_forgotten"))));
++    mark_persistent(machine::unknown_type->raw());
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
-@@ -1348,6 +1392,8 @@
+@@ -1348,6 +1394,9 @@
  void finalize_type_checker() {
      delete g_kernel_fresh;
      delete g_bool_true;
 +    delete machine::bool_false;
 +    delete machine::of_nat;
++    delete machine::unknown_type;
      delete g_eager_reduce;
      delete g_dont_care;
      delete g_nat_succ;

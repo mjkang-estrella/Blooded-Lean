@@ -57,6 +57,9 @@ namespace blooded
 // Result: 0 decline, 1 finished, 2 step limit, 3 compile global st[7],
 // 4 collect garbage, 5 grow the stack, 6 large arithmetic.
 
+// Global 0 stands for proofs, global 1 for types and everything unsupported.
+priv const PROOF: u64 = 2
+priv const ERASED: u64 = 10
 priv const NAT_LIMIT: u64 = 9223372036854775808
 priv const MEMO_SITES: u64 = 4096
 priv const MEMO_SHORT: u64 = 48
@@ -411,6 +414,39 @@ priv fn equal(code: [u64], glob: [u64], heap: [u64], big: [u64], x0: u64, y0: u6
     left
 }
 
+// Compare two words that stand for terms of the same type. Agreement implies
+// that Lean's conversion test succeeds: constructors agree if their fields do,
+// proofs are irrelevant, and a single object agrees with itself. Returns 0 if
+// the terms may differ, the unused budget shifted left with bit 0 set if they
+// agree, and otherwise a suspension that has to be evaluated first.
+priv fn same(code: [u64], glob: [u64], heap: [u64], big: [u64], x0: u64, y0: u64, budget: u64) -> u64 {
+    if budget == 0 { return 0 }
+    let left = budget - 1
+    let x = settle(glob, heap, x0)
+    let y = settle(glob, heap, y0)
+    if x == y {
+        if (x & 7) != 2 || x == PROOF { return (left << 1) | 1 }
+        let k = glob[(x >> 3) * 4]
+        return if k == 5 || k == 6 { 0 } else { (left << 1) | 1 }
+    }
+    if x == PROOF || y == PROOF || x == ERASED || y == ERASED { return 0 }
+    if !is_value(glob, heap, x) { return x }
+    if !is_value(glob, heap, y) { return y }
+    if limbs(code, heap, x) != 0 && limbs(code, heap, y) != 0 {
+        return if compare(code, heap, big, x, y) == 1 { (left << 1) | 1 } else { 0 }
+    }
+    if (x & 7) != 0 || (y & 7) != 0 { return 0 }
+    let p = x >> 3
+    let q = y >> 3
+    if heap[p] != heap[q] || (heap[p] & 15) != 5 { return 0 }
+    for i in 1..=size_of(heap[p]) {
+        let r = same(code, glob, heap, big, heap[p + i], heap[q + i], left)
+        if (r & 1) == 0 { return r }
+        left = r >> 1
+    }
+    (left << 1) | 1
+}
+
 // Contribution of a settled word to an identity hash, 0 for suspensions.
 @inline
 priv fn identity(code: [u64], glob: [u64], heap: [u64], big: [u64], x: u64) -> u64 {
@@ -497,7 +533,7 @@ priv fn snapshot_size(heap: [u64], x: u64) -> u64 {
 // 10 WINDOW dst a k m      (a >>> k) &&& m on evaluated operands
 // 11 FIELD dst a i         field of an evaluated constructor
 // 12 COMPARE dst op a b yes no   Nat.beq (4) and Nat.ble (5)
-// 13 SAME a b              continue only if two evaluated words are equal
+// 13 SAME a b desc         continue only if two evaluated operands agree, see `same`
 // 14 STUCK
 // 15 SHARE site f n a..   TAIL that first consults the table of earlier calls, tail call if site >= 2^32
 // 16 RESIDUE dst op a b m next   a value congruent to a * b or a ^ b modulo m,
@@ -767,15 +803,24 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     pc += 7
                 }
                 13 => {
-                    let x = operand(regs, code[pc + 1])
-                    let y = operand(regs, code[pc + 2])
-                    if x != y {
-                        if limbs(code, heap, x) == 0 || limbs(code, heap, y) == 0 { return 0 }
-                        if compare(code, heap, big, x, y) != 1 { return 0 }
-                    } else if (x & 7) == 2 {
-                        if glob[(x >> 3) * 4] != 7 { return 0 }
+                    let r = same(code, glob, heap, big, operand(regs, code[pc + 1]), operand(regs, code[pc + 2]), 256)
+                    if r == 0 { return save(mut st, now, 0, pc, 0, sp, hp, top, 0) }
+                    if (r & 1) == 1 {
+                        now += (513 - r) >> 2
+                        pc += 4
+                    } else {
+                        // Evaluate a suspended part, then start again.
+                        let d = code[pc + 3]
+                        let n = code[d + 2]
+                        if sp + n + 1 > space { return save(mut st, now, 0, pc, 0, sp, hp, top, 5) }
+                        for i in 0..n { stack[sp + i] = regs[code[d + 3 + i]] }
+                        sp += n + 1
+                        stack[sp - 1] = 4 | (d << 4)
+                        now += 16
+                        v = r
+                        top = 0
+                        mode = 1
                     }
-                    pc += 3
                 }
                 15 => {
                     let site = code[pc + 1] & 4294967295
@@ -894,7 +939,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         pc = code[pc + 6]
                     }
                 }
-                _ => { return 0 }
+                _ => { return save(mut st, now, 0, pc, 0, sp, hp, top, 0) }
             }
         } else if mode == 1 {
             // Enter v. Pending arguments, if any, are on the stack.
@@ -921,7 +966,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                 } else if kind == 0 {
                     st[7] = v >> 3
                     return save(mut st, now, 1, 0, v, sp, hp, 0, 3)
-                } else { return 0 }
+                } else { return save(mut st, now, 1, 0, v, sp, hp, 0, 0) }
             } else if tag == 0 {
                 let p = v >> 3
                 let h = heap[p]

@@ -1,6 +1,8 @@
 // Included in namespace lean, inside namespace machine, after Machine.
 static unsigned lambda_depth(expr const & e) { return Machine::lambdas(e); }
 
+#include "convert.inc"
+
 // The step functions of a recursor receive the fields and then one recursive
 // result per recursive field. A loop is only needed if some result is used.
 static bool uses_recursion(Recursor const & r, Val const * minors) {
@@ -66,7 +68,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             continue;
         }
         case expr_kind::Let: {
-            int env = extend(v.env, bind(b, sub(let_value(e)), let_body(e)));
+            int env = extend(v.env, bind(b, ground(sub(let_value(e))), let_body(e)));
             v = closure(let_body(e), env);
             continue;
         }
@@ -84,7 +86,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
                 if (args.size() >= info.arity && inlines && (info.inlined ||
                         std::any_of(args.begin(), args.end(), [&](Val const & a) { return fragile(a); }))) {
                     --inlines;
-                    v = {-1, info.value, -1};
+                    v = {-1, m.instance(info, e), -1};
                     continue;
                 }
                 return {Kind::Global, v, &info};
@@ -97,8 +99,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             Recursor const & r = *info.rec;
             auto fixed = fixed_arguments(r, args);
             if (r.k) {
-                // Eq.rec at syntactically equal indices.
-                if (!r.equality || !(args[args.size() - 2] == args[args.size() - r.major])) return {Kind::Case, v, &info};
+                if (!reflexive(b, r, args)) return {Kind::Case, v, &info};
                 Val minor = fixed.back();
                 args.resize(args.size() - info.arity);
                 v = minor;
@@ -167,10 +168,10 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         if (o.evaluated || (o.cls == Operand::Const && ((o.word & 1) || (o.word & 7) == 6))) { b.emit(Ret); b.operand(o); }
         else { b.emit(Tail); b.operand(o); b.emit(0); }
     };
-    auto call = [&](Operand const & f, std::vector<bool> const * erase) {
+    auto call = [&](Operand const & f, Constant_ const * info) {
         std::vector<Operand> ops;
         for (size_t i = 0; i < args.size(); ++i)
-            ops.push_back(erase && i < erase->size() && (*erase)[i] ? Operand() : atom(b, arg(i)));
+            ops.push_back(info && info->use_of(i) ? Operand() : atom(b, arg(i)));
         // Calls consult earlier results. The machine treats tail calls
         // separately, since recording their results needs stack space.
         if (!ops.empty() && m.sites < 4096) {
@@ -201,7 +202,7 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         }
         std::vector<Operand> ops;
         for (unsigned i = h.info->params; i < h.info->arity; ++i)
-            ops.push_back(i < h.info->erase.size() && h.info->erase[i] ? Operand() : atom(b, arg(i)));
+            ops.push_back(h.info->use_of(i) ? erased_operand(h.info->use_of(i)) : atom(b, arg(i)));
         unsigned dst = b.next;
         b.emit(Make); b.target(dst); b.emit(Data | (static_cast<Word>(h.info->index) << 4)); b.emit(ops.size());
         for (auto const & o : ops) b.operand(o);
@@ -209,7 +210,7 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         return ret(local_operand(dst, true));
     }
     case Kind::Global:
-        return call({Operand::Const, false, global_word(m.global(const_name(h.val.e)))}, &h.info->erase);
+        return call({Operand::Const, false, global_word(m.global(const_name(h.val.e)))}, h.info);
     case Kind::Prim:
         return ret(prim(b, h.info->op, arg(0), h.info->op == Succ ? junk() : arg(1)));
     case Kind::Case: {
@@ -218,12 +219,19 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         for (size_t i = r.major + 1; i < args.size(); ++i) extra.push_back(arg(i));
         std::vector<Val> rest(extra.rbegin(), extra.rend());
         if (r.k) {
-            if (!r.equality) { b.emit(Stuck); return; }
-            // The cast computes only if both sides evaluate to the same atom.
-            // Then the major premise has the type of Eq.refl by conversion.
-            Operand x = strict(b, arg(1)), y = strict(b, arg(r.major - 1));
-            b.emit(Same); b.operand(x); b.operand(y);
-            return tail(b, arg(3), rest);
+            // Otherwise compare the values of the indices, as far as the machine
+            // can. Then the major premise has the type of the constructor.
+            std::vector<std::pair<Val, Val>> open;
+            if (!reflexive(b, r, args, &open)) { b.emit(Stuck); return; }
+            for (auto const & pair : open) {
+                Operand x = strict(b, pair.first), y = strict(b, pair.second);
+                size_t start = b.code.size();
+                b.emit(Same); b.operand(x); b.operand(y);
+                b.suspensions.push_back({b.code.size(), start, 0, b.next});
+                b.peak = std::max(b.peak, b.next + 1);
+                b.emit(0);
+            }
+            return tail(b, arg(r.params + r.motives), rest);
         }
         auto fixed = fixed_arguments(r, args);
         Val const * minors = fixed.data() + r.params + r.motives;
@@ -331,7 +339,7 @@ Val Compiler::loop(Block & b, name const & n, Recursor const & r, std::vector<Va
 
 Val Compiler::structure(Block & b, expr const & ctor, unsigned params, std::vector<Val> const & fields) {
     expr e = ctor;
-    for (unsigned i = 0; i < params; ++i) e = mk_app(e, mk_Prop());
+    for (unsigned i = 0; i < params; ++i) e = mk_app(e, *unknown_type);
     int env = -1;
     bool weak = false;
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -351,7 +359,7 @@ std::optional<Val> Compiler::constructor(Block & b, Val v) {
     std::vector<Val> fields(info.fields);
     expr const * p = &v.e;
     for (unsigned i = info.fields; i-- > 0; p = &app_fn(*p)) {
-        fields[i] = info.params + i < info.erase.size() && info.erase[info.params + i] ? junk() : delay(b, closure(app_arg(*p), v.env), false);
+        fields[i] = info.use_of(info.params + i) ? junk() : delay(b, closure(app_arg(*p), v.env), false);
     }
     return structure(b, f, info.params, fields);
 }
@@ -635,7 +643,7 @@ Operand Compiler::atom(Block & b, Val const & v) {
         }
         std::vector<Operand> ops;
         for (unsigned i = h.info->params; i < h.info->arity; ++i)
-            ops.push_back(i < h.info->erase.size() && h.info->erase[i] ? Operand() : atom(b, args[args.size() - 1 - i]));
+            ops.push_back(h.info->use_of(i) ? erased_operand(h.info->use_of(i)) : atom(b, args[args.size() - 1 - i]));
         unsigned dst = b.next;
         b.emit(Make); b.target(dst); b.emit(Data | (static_cast<Word>(h.info->index) << 4)); b.emit(ops.size());
         for (auto const & o : ops) b.operand(o);
