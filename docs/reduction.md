@@ -80,11 +80,14 @@ A run returns to C++ after at most 65,536 instructions to check for
 cancellation, stack space and heartbeats. The heap is limited to 512 MiB per type
 checker plus the numbers in the separate area. Exceeding a limit declines, and
 the kernel then starts from the original term with the heartbeats it had before.
-A successful run costs one heartbeat per sixteen instructions. Translation and
-collections count as instructions according to the time they take.
+A successful run costs one heartbeat per sixteen instructions. Time spent on
+translation, collections and long arithmetic counts against the machine, but
+costs no heartbeats, and neither does anything in shadow mode. A run that would
+exceed the heartbeats left declines.
 
 After a decline the machine turns everything under evaluation back into
 suspensions, so finished work stays available to the next term. If a collection
 has already dropped the contents of such a suspension, all values except numbers
 below 2⁶³ and constructors without fields are forgotten. A checker that wasted
-too much work on declined terms stops using the machine.
+too much work on declined terms stops using the machine. Its buffers are returned
+then, and also after a run that filled the heap or the stack.

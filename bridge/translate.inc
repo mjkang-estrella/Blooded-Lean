@@ -46,7 +46,10 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         spend();
         if (v.bind >= 0) {
             Binding const & x = bindings[v.bind];
-            if (x.data && mode == Mode::Peek) { v = Val(x.value); continue; }
+            if (mode == Mode::Peek) {
+                int shape = x.data ? v.bind : x.shape >= 0 && within(&b, x.region) ? x.shape : -1;
+                if (shape >= 0) { v = Val(bindings[shape].value); continue; }
+            }
             if (!x.delayed || has_operand(b, v.bind)) return {Kind::Variable, v};
             if ((x.once && single_entry(&b, x.owner)) || (mode == Mode::Tail && x.owner == &b)) {
                 Val next = x.value;
@@ -109,7 +112,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             Recursor const & r = *info.rec;
             auto fixed = fixed_arguments(r, args);
             if (r.k) {
-                if (!reflexive(b, r, args)) return {Kind::Case, v, &info};
+                if (!reflexive(b, r, v.e, args)) return {Kind::Case, v, &info};
                 Val minor = fixed.back();
                 args.resize(args.size() - info.arity);
                 v = minor;
@@ -233,14 +236,15 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         std::vector<Val> rest(extra.rbegin(), extra.rend());
         if (r.k) {
             // Expose the shape of variables that block the conversion test. What
-            // is learned holds for the rest of this block.
+            // is learned holds for the rest of this block and for closures it
+            // creates, but not for code that a surrounding block runs earlier.
             std::vector<std::pair<int, Binding>> known;
             struct Restore {
                 Compiler & c; std::vector<std::pair<int, Binding>> & known;
                 ~Restore() { while (!known.empty()) { c.bindings[known.back().first] = known.back().second; known.pop_back(); } }
             } restore{*this, known};
             bool agree = false;
-            while (!(agree = reflexive(b, r, args)) && known.size() < 8) {
+            while (!(agree = reflexive(b, r, h.val.e, args)) && known.size() < 8) {
                 expr maker;
                 std::optional<int> id;
                 for (unsigned i = 0; i < r.indices && !id; ++i) id = opaque_scrutinee(b, arg(r.major - r.indices + i), maker);
@@ -256,14 +260,14 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
                 }
                 Val shape = structure(b, maker, info.params, fields);
                 known.push_back({*id, bindings[*id]});
-                bindings[*id].data = true;
-                bindings[*id].value = bindings[shape.bind].value;
+                bindings[*id].shape = shape.bind;
+                bindings[*id].region = &b;
             }
             // Otherwise compare the values of the indices, as far as the machine
             // can. Then the major premise has the type of the constructor.
             if (!agree) {
                 std::vector<std::pair<Val, Val>> open;
-                if (!reflexive(b, r, args, &open)) { b.emit(Stuck); return; }
+                if (!reflexive(b, r, h.val.e, args, &open)) { b.emit(Stuck); return; }
                 for (auto const & pair : open) {
                     Operand x = strict(b, pair.first), y = strict(b, pair.second);
                     size_t start = b.code.size();

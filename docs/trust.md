@@ -21,23 +21,34 @@ constant. The points that need care are listed here.
   own reduction does. Programs in `MetaM` can ask the kernel to compare terms that
   have no type. The answers can then differ from Lean's.
 - **Standard types.** Literals, `Nat.rec` and the primitive operations agree only
-  for the usual `Nat` and `Bool`. The machine checks both declarations first.
-  A primitive operation must have no universe parameters, as in Lean's kernel.
+  for the usual `Nat` and `Bool`. The machine checks both declarations first,
+  and lets Lean confirm the equations of `Nat.add`, `Nat.sub` and `Nat.mod` that
+  it applies to variables. A primitive operation must have no universe
+  parameters, as in Lean's kernel.
 - **Erasure.** Arguments whose type is a sort, a type former or a proposition
   are replaced by a word that declines when evaluated. Proofs never decide a
   result. Terms that differ only in erased types can share one object, so
   identity of objects says nothing about types.
 - **Casts.** A recursor with rule K reduces only if the indices of its major
-  premise are convertible to those of the constructor. The proof itself is not
-  inspected. The test during translation follows a subset of Lean's conversion
-  rules and treats a forgotten type as different from everything, itself included.
-  The comparison at run time requires equal numbers and constructors in all fields.
+  premise are convertible to those of the constructor. The test during
+  translation follows a subset of Lean's conversion rules and treats a forgotten
+  type as different from everything, itself included. The comparison at run time
+  requires equal numbers and constructors in all fields.
+- **Types of proofs.** The machine takes the indices of a cast from the recursor,
+  while Lean infers them from the type of the proof. It also skips proofs and
+  type parameters inside of two constructors that it compares. All of these are
+  convertible by typing, so the result is right in Lean's type theory. Lean's
+  conversion test is not transitive, however. If a type mentions a function that
+  computes with an opaque proof, such as `And.rec` on a constant, Lean can fail to
+  see the conversion and reject a proof that the machine accepts. Shadow mode
+  reports such cases. So far they come only from tests written for this purpose.
 - **Projected loops.** A loop computes a single component of a pair only if the
   motive is that pair type at every index.
 - **Unequal results.** Two different literals or constructors are never
   convertible, so `is_def_eq` may answer no without further steps.
 - **Limits.** Primitive operations keep Lean's bounds on exponents, shift
-  counts and numeral size. Where Lean refuses, the machine declines.
+  counts and numeral size. Where Lean refuses to evaluate an operation, the
+  machine declines, unless it does not need the value at all.
 - **Reuse.** A recorded call is reused only for the same function and arguments,
   compared structurally after the hash. Its value does not depend on erased
   arguments, because a run that needs one declines. Values die with the type checker state

@@ -5,8 +5,10 @@
 // unclear counts as different. Rule K can also collect pairs of values that
 // still have to be compared at run time.
 //
-// Both terms must have the same type by construction. Arguments of a common
-// head then have the same type as well, and proofs among them agree.
+// Both terms must have the same type by construction. Lean compares proofs by
+// their types, which are not known here. The proofs inside of constructors with
+// equal data have equal types by typing. A function could compute with a proof,
+// so among its arguments only the same proofs agree.
 
 // A Nat as base + offset. A literal has no base.
 struct Offset { std::optional<Val> base; nat offset; };
@@ -39,7 +41,7 @@ Compiler::Head Compiler::view(Block & b, Val v, std::vector<Val> & args) {
             if (op == Mod && !y->is_zero()) return done(*x % *y);
         }
         if (y && y->is_zero() && (op == Add || op == Sub)) { v = Val(args[1]); args.clear(); continue; }
-        if (x && x->is_zero() && (op == Mod || op == Div)) return done(nat());
+        if (x && x->is_zero() && op == Mod) return done(nat());
         return h;
     }
 }
@@ -66,13 +68,18 @@ static bool same_levels(levels const & a, levels const & b) {
     return is_nil(*x) && is_nil(*y);
 }
 
+static levels without_first(levels const & l) { return levels(tail(l)); }
+
 bool Compiler::convertible(Block & b, Val v, Val w) {
     std::vector<Val> xs, ys;
     auto agree = [&](size_t from, Constant_ const * info) {
         if (xs.size() != ys.size()) return false;
-        for (size_t i = from; i < xs.size(); ++i)
-            if (!(info && info->use_of(i) == Constant_::Proof) &&
-                    !convertible(b, xs[xs.size() - 1 - i], ys[ys.size() - 1 - i])) return false;
+        for (size_t i = from; i < xs.size(); ++i) {
+            Val const & x = xs[xs.size() - 1 - i], & y = ys[ys.size() - 1 - i];
+            if (info && info->use_of(i) == Constant_::Proof) {
+                if (info->kind != Constant_::Ctor && (is_junk(x) || !(x == y))) return false;
+            } else if (!convertible(b, x, y)) return false;
+        }
         return true;
     };
     auto opaque = [&] { bindings.push_back({&b, false, false, {}}); return variable(bindings.size() - 1); };
@@ -124,7 +131,7 @@ bool Compiler::convertible(Block & b, Val v, Val w) {
             continue;
         }
         case Kind::Ctor:
-            return h.info == k.info && agree(h.info->params, h.info);
+            return h.info == k.info && agree(0, h.info);
         case Kind::Global: case Kind::Case: case Kind::Lift:
             // The levels of recursors in computation rules are not instantiated.
             if (h.info == k.info && same_levels(const_levels(h.val.e), const_levels(k.val.e)) &&
@@ -230,11 +237,19 @@ bool Compiler::returns(Block & b, Recursor const & r, std::vector<Val> const & a
 // Rule K for a recursor whose only constructor has no fields. The major
 // premise has the type of the constructor if the indices agree. Without a list
 // for open equations the answer is definite.
-bool Compiler::reflexive(Block & b, Recursor const & r, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open) {
+bool Compiler::reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open) {
     int env = -1;
     for (unsigned i = 0; i < r.params; ++i) env = extend(env, args[args.size() - 1 - i]);
     for (unsigned i = 0; i < r.indices; ++i) {
-        Val x = closure(r.targets[i], env), y = args[args.size() - 1 - (r.major - r.indices + i)];
+        expr target = r.targets[i];
+        if (has_param_univ(target)) {
+            // The first level of a recursor that can return data is its own.
+            levels ls = const_levels(rec);
+            if (length(ls) == length(r.lparams) + 1) ls = without_first(ls);
+            if (length(ls) != length(r.lparams)) return false;
+            target = instantiate_lparams(target, r.lparams, ls);
+        }
+        Val x = closure(target, env), y = args[args.size() - 1 - (r.major - r.indices + i)];
         if (is_junk(x) || is_junk(y)) return false;
         if (!(x == y) && !probe([&] { return open ? obligations(b, x, y, *open) : convertible(b, x, y); })) return false;
     }

@@ -21,7 +21,8 @@ modes = ("original", "shadow", "blood")
 stuck = {"InvalidStuckCast", "InvalidStuckNatBool", "InvalidStuckOpaque", "InvalidStuckPropext"}
 partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque", "QuotCast", "RawRec",
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
-                   "Declines", "DeepTerms"}
+                   "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
+                   "InvalidKnownShape"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):

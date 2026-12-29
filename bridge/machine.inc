@@ -135,14 +135,46 @@ constexpr Word steps_per_node = 128;     // of translation, by time
 template<size_t flet<size_t>::* field> struct Saved { friend size_t saved(flet<size_t> const & f) { return f.*field; } };
 size_t saved(flet<size_t> const & f);
 template struct Saved<&flet<size_t>::m_old_value>;
-static void charge(size_t heartbeats) {
-    size_t now;
-    {
-        scope_heartbeat probe(0);
-        now = saved((flet<size_t> const &) probe); // the base is private
-    }
+static size_t heartbeats() {
+    scope_heartbeat probe(0);
+    return saved((flet<size_t> const &) probe); // the base is private
+}
+static void charge(size_t n) {
     alignas(scope_heartbeat) char lasting[sizeof(scope_heartbeat)];
-    new (lasting) scope_heartbeat(now + heartbeats);
+    new (lasting) scope_heartbeat(heartbeats() + n);
+}
+
+static thread_local unsigned disabled = 0;
+struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
+
+// The equations of Nat that the translation applies to variables. Lean computes
+// with numerals by the names of the operations, but variables follow the
+// definitions, and a file without the prelude could define them differently.
+static bool usual_arithmetic(environment const & env) {
+    struct Known { expr add, sub, mod; };
+    static thread_local Known * known = nullptr; // never freed, threads end without Lean's allocator
+    auto value = [&](expr const & f) {
+        auto info = env.find(const_name(f));
+        return info && info->is_definition() ? info->to_definition_val().get_value() : expr();
+    };
+    expr add = value(*g_nat_add), sub = value(*g_nat_sub), mod = value(*g_nat_mod);
+    if (known && is_eqp(add, known->add) && is_eqp(sub, known->sub) && is_eqp(mod, known->mod)) return true;
+    Disable guard;
+    scope_heartbeat scope(0);
+    expr nat_type = mk_constant("Nat"), x = mk_bvar(nat(0)), y = mk_bvar(nat(1)), zero = mk_lit(literal(nat(0)));
+    auto fun = [&](expr const & e) { return mk_lambda("n", nat_type, e); };
+    auto succ = [&](expr const & e) { return mk_app(*g_nat_succ, e); };
+    auto same = [&](expr const & f, expr const & a, expr const & b) {
+        if (!env.find(const_name(f))) return true;
+        try { return type_checker(env).is_def_eq(fun(fun(a)), fun(fun(b))); } catch (exception &) { return false; }
+    };
+    bool ok = same(*g_nat_add, mk_app(*g_nat_add, y, succ(x)), succ(mk_app(*g_nat_add, y, x))) &&
+        same(*g_nat_add, mk_app(*g_nat_add, y, zero), y) && same(*g_nat_sub, mk_app(*g_nat_sub, y, zero), y) &&
+        same(*g_nat_mod, mk_app(*g_nat_mod, zero, x), zero);
+    if (!ok) return false;
+    if (!known) known = new Known();
+    *known = {add, sub, mod};
+    return true;
 }
 
 struct Machine {
@@ -152,6 +184,7 @@ struct Machine {
     Arena arena;
     unsigned sites = 0;              // calls that may use the memo table
     size_t kept = 0;                 // live words after the last collection
+    bool full = false;               // the heap or the stack reached its limit
     Word st[state_words];
     std::vector<expr> sources;       // expression behind a pending global
     std::vector<char> named;         // global is a constant
@@ -164,6 +197,7 @@ struct Machine {
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
     long credit = 1L << 26;          // steps that declined runs may still waste
     Word work = 0;                   // steps charged for translation
+    Word aside = 0;                  // part of st[6] that Lean would not count as reductions
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
 
     explicit Machine(environment const & e): env(e), regs(512, 1) {
@@ -176,7 +210,7 @@ struct Machine {
         std::fill(st, st + state_words, 0);
         st[4] = 1;
         for (int i = 0; i < 2; ++i) add_global(Unavailable, 0, 0, 0, expr(), false);
-        if (!standard(env)) credit = 0;
+        if (!standard(env) || !usual_arithmetic(env)) credit = 0;
     }
     ~Machine() {
         if (debug) for (size_t i = 0; i < sites && i < memo.size(); ++i)
@@ -290,6 +324,7 @@ struct Machine {
             for (unsigned i = 0; i < r->params; ++i, t = &binding_body(*t)) if (!is_pi(*t)) return nullptr;
             if (get_app_num_args(*t) != r->params + r->indices) return nullptr;
             r->targets.resize(r->indices);
+            r->lparams = c->get_lparams();
             for (unsigned i = r->indices; i-- > 0; t = &app_fn(*t)) r->targets[i] = app_arg(*t);
         }
         for (recursor_rule const & rule : v.get_rules()) {
@@ -370,13 +405,14 @@ struct Machine {
             lean::names const * rest = &v.get_cnstrs();
             for (auto const & c : ctors) {
                 if (is_nil(*rest) || head(*rest) != name(name(type), c.first)) return false;
-                if (env.get(head(*rest)).to_constructor_val().get_nfields() != c.second) return false;
+                expr const type = env.get(head(*rest)).get_type(), result = mk_constant(name(info->get_name()));
+                if (type != (c.second ? mk_arrow(result, result) : result)) return false;
                 rest = &tail(*rest);
             }
             return is_nil(*rest);
         };
         return g_nat_max_size >= LEAN_NAT_MAX_SIZE_DEFAULT && shape("Nat", {{"zero", 0}, {"succ", 1}}) &&
-            (!env.find(name("Bool")) || shape("Bool", {{"false", 0}, {"true", 0}}));
+            shape("Bool", {{"false", 0}, {"true", 0}});
     }
     // The value of a definition at the levels of this occurrence.
     expr instance(Constant_ const & c, expr const & occurrence) {
@@ -729,6 +765,7 @@ struct Machine {
         count(stats.copied_words, live);
         kept = live;
         st[6] += live / 4;
+        aside += live / 4;
         if (blooded::profile) {
             unsigned long seen = stats.peak_words.load();
             while (seen < used && !stats.peak_words.compare_exchange_weak(seen, used)) {}
@@ -778,9 +815,21 @@ struct Machine {
         clear_memo();
         for (size_t g = 0; g < glob.size(); g += 4) {
             Word v = glob[g + 1];
-            bool atom = (v & 1) || (v & 7) == 6 || ((v & 7) == 2 && glob[4 * (v >> 3)] == Nullary);
-            if (glob[g] == Busy || (glob[g] == Evaluated && !atom)) { glob[g] = Constant; glob[g + 1] = glob[g + 3]; }
+            auto atom = [&] { return (v & 1) || (v & 7) == 6 || ((v & 7) == 2 && glob[4 * (v >> 3)] == Nullary); };
+            if (glob[g] == Busy || (glob[g] == Evaluated && !atom())) { glob[g] = Constant; glob[g + 1] = glob[g + 3]; }
         }
+    }
+
+    // Lean's own reduction starts over after a run that exceeded a limit, and
+    // may need the memory.
+    void shrink() {
+        forget();
+        kept = 0;
+        for (Space * p : {&heap, &spare, &stack}) p->release();
+        heap.resize(first_heap);
+        stack.resize(first_stack);
+        if (memo.size() > memo_sites + first_memo) { memo.release(); memo.resize(memo_sites + first_memo); }
+        if (credit <= 0) { std::vector<Word>().swap(code); std::vector<Word>().swap(glob); }
     }
 
     optional<expr> result() {
@@ -824,9 +873,10 @@ struct Machine {
 
     // Evaluate e, or explain why not. The steps so far are st[6]. An intact
     // state can be unwound.
-    optional<expr> attempt(expr const & e, char const * & reason, bool & intact) {
+    // The heartbeats left are `limit`, if there is a limit.
+    optional<expr> attempt(expr const & e, char const * & reason, bool & intact, std::optional<size_t> limit) {
         Word begin = st[6];
-        size_t limit = get_max_heartbeat();
+        auto heartbeats = [&, start = aside] { return (st[6] - begin - (aside - start)) / steps_per_heartbeat; };
         unsigned g;
         try { g = global(e); } catch (Unsupported &) { return none_expr(); }
         st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0;
@@ -845,20 +895,24 @@ struct Machine {
                 return r;
             }
             if (st[6] - begin > max_time) { reason = "step limit"; return none_expr(); }
-            if (limit && (st[6] - begin) / steps_per_heartbeat > limit) { reason = "heartbeats"; return none_expr(); }
+            if (limit && heartbeats() > *limit) { reason = "heartbeats"; return none_expr(); }
             if (status == 2) continue;
             if (status == 3) {
                 compile(st[7]);
                 if (sites && memo.empty()) memo.clear(memo_sites + first_memo);
                 st[6] += 256 + work;
+                aside += 256 + work;
                 work = 0;
             } else if (status == 4) {
-                if (!collect(intact)) { reason = "heap limit"; return none_expr(); }
+                if (!collect(intact)) { reason = "heap limit"; full = true; return none_expr(); }
             } else if (status == 5) {
-                if (stack.size() >= max_stack) { reason = "stack limit"; return none_expr(); }
+                if (stack.size() >= max_stack) { reason = "stack limit"; full = true; return none_expr(); }
                 stack.resize(stack.size() * 2);
             } else if (status == 6) {
-                if (!large_operation(intact)) {
+                Word before = st[6] - aside;
+                bool done = large_operation(intact);
+                aside = st[6] - before;
+                if (!done) {
                     reason = "large operation";
                     if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); }
                     return none_expr();
@@ -873,19 +927,26 @@ struct Machine {
     optional<expr> run(expr const & e) {
         if (credit <= 0) return none_expr();
         if (!blooded::ready()) { count(stats.traps); return none_expr(); }
-        Word begin = st[6];
+        Word begin = st[6], start = aside;
+        std::optional<size_t> limit;
+        if (size_t max = get_max_heartbeat()) limit = max - std::min(max, heartbeats());
         optional<expr> r;
         char const * reason = "unsupported";
         struct Restore { // also on interruption
             Machine & m; bool ok = false, intact = false;
-            ~Restore() { if (!ok) m.abandon(intact); }
+            ~Restore() {
+                if (ok) return;
+                m.abandon(intact);
+                if (m.credit <= 0 || m.full) m.shrink();
+                m.full = false;
+            }
         } restore{*this};
         {
             // Lean's own reduction must find the counter unchanged if it has to
             // start over. Every limit except cancellation declines.
             scope_heartbeat scope(0);
             auto give_up = [&] { restore.intact = false; credit = 0; reason = "resource limit"; };
-            try { r = attempt(e, reason, restore.intact); }
+            try { r = attempt(e, reason, restore.intact, limit); }
             catch (throwable &) { give_up(); }
             catch (std::bad_alloc &) { give_up(); }
             catch (std::length_error &) { give_up(); }
@@ -897,7 +958,7 @@ struct Machine {
             Word again = std::min(spent, lost);
             lost -= again;
             credit -= static_cast<long>(again);
-            if (get_max_heartbeat()) charge(spent / steps_per_heartbeat);
+            if (limit && blooded::mode == blooded::Mode::blood) charge((spent - (aside - start)) / steps_per_heartbeat);
         } else {
             credit -= static_cast<long>(spent) + 1000;
             count(stats.declined, 1);
@@ -916,8 +977,6 @@ struct Machine {
 // Machines are keyed by the type checker state that owns the caches, and die
 // with it, so an address can never refer to a stale environment.
 static thread_local std::vector<std::pair<void *, std::unique_ptr<Machine>>> machines;
-static thread_local unsigned disabled = 0;
-struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
 
 static void release(void * key) {
     for (size_t i = machines.size(); i-- > 0;)

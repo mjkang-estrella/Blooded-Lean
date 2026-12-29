@@ -28,6 +28,7 @@ struct Recursor {
     unsigned motive; // the one for the major premise
     bool k, nat;
     std::vector<expr> targets; // for rule K: indices of the constructor in terms of the parameters
+    names lparams;             // and of these universe parameters
     struct Rule { unsigned fields, recursive, minor; expr rhs; };
     std::vector<Rule> rules; // in constructor order, minor = step function index
 };
@@ -65,6 +66,8 @@ struct Binding {
     bool data = false;    // value is a constructor applied to variables
     bool fragile = false; // mentions a recursive result of a split loop
     bool poison = false;  // a component that does not exist in a split loop
+    int shape = -1;       // a value like data that holds only inside `region`
+    Block const * region = nullptr;
 };
 struct EnvNode { Val value; int parent; bool fragile, shared = false; };
 
@@ -300,6 +303,10 @@ struct Compiler {
     std::optional<Val> constructor(Block & b, Val v);
     Val structure(Block & b, expr const & ctor, unsigned params, std::vector<Val> const & fields);
 
+    static bool within(Block const * b, Block const * region) {
+        while (b && b != region) b = b->parent;
+        return b;
+    }
     static bool single_entry(Block const * b, Block const * owner) {
         for (; b != owner; b = b->parent) if (!b || b->function) return false;
         return true;
@@ -343,7 +350,7 @@ struct Compiler {
     std::optional<int> opaque_scrutinee(Block & b, Val v, expr & maker);
     bool returns(Block & b, Recursor const & r, std::vector<Val> const & args, name const & type);
     bool obligations(Block & b, Val const & v, Val const & w, std::vector<std::pair<Val, Val>> & open);
-    bool reflexive(Block & b, Recursor const & r, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open = nullptr);
+    bool reflexive(Block & b, Recursor const & r, expr const & rec, std::vector<Val> const & args, std::vector<std::pair<Val, Val>> * open = nullptr);
 
     bool match_loop(Block & b, name const & rec, std::vector<Val> const & minors, int & self) const {
         for (auto it = loops.rbegin(); it != loops.rend(); ++it) {
