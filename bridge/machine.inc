@@ -128,6 +128,7 @@ constexpr size_t retained = 1 << 20, state_words = 32;
 constexpr size_t memo_sites = 3 * 4096, first_memo = 4 << 12, max_memo = 4 << 18;
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38, cast_time = 1 << 24;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
+constexpr size_t max_products = 1 << 21; // words of recent results
 constexpr size_t max_terms = 1 << 20; // to keep for terms with let variables
 // Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
 // far, in seconds of processor time, which makes 4% together.
@@ -589,6 +590,47 @@ struct Machine {
         return e ? e - 1 + distance(x.shift) : -1;
     }
 
+    // Recent results of slow operations. Lean keeps the normal form of a term
+    // that occurs in every iteration of a loop.
+    struct Product {
+        int op = None;
+        std::vector<Word> x, y, value;
+        size_t size() const { return x.size() + y.size() + value.size(); }
+    };
+    std::vector<Product> products; // by hash
+    size_t product_words = 0;
+    static bool slow(int op, Limbs const & x, Limbs const & y) {
+        size_t n = std::min(x.size, y.size), m = std::max(x.size, y.size);
+        return op == Pow ? y.size == 1 && *y.data >= 64 : op == Gcd ? m >= 12 : (op == Mul || op == Div || op == Mod) && n >= 12;
+    }
+    Product & product(int op, Limbs const & x, Limbs const & y) {
+        if (products.empty()) products.resize(256);
+        Word h = op;
+        for (Limbs const * l : {&x, &y}) {
+            h = (h ^ l->size) * 0x9e3779b97f4a7c15;
+            if (l->size) h = ((h ^ l->data[0]) * 0x9e3779b97f4a7c15 ^ l->data[l->size - 1]) * 0x9e3779b97f4a7c15;
+        }
+        return products[h >> 56];
+    }
+    static bool matches(Product const & p, int op, Limbs const & x, Limbs const & y) {
+        auto same = [](std::vector<Word> const & v, Limbs const & l) { return v.size() == l.size && std::equal(v.begin(), v.end(), l.data); };
+        return p.op == op && same(p.x, x) && same(p.y, y);
+    }
+    void keep(Product & p, int op, Limbs const & x, Limbs const & y, Word const * out, size_t n) {
+        size_t size = x.size + y.size + n;
+        if (size > max_products) return;
+        product_words -= p.size();
+        if (product_words + size > max_products) {
+            for (Product & q : products) q = Product();
+            product_words = 0;
+        }
+        product_words += size;
+        p.op = op;
+        p.x.assign(x.data, x.data + x.size);
+        p.y.assign(y.data, y.data + y.size);
+        p.value.assign(out, out + n);
+    }
+
     // Finish an OP instruction whose operands are too long for the machine's
     // own loops. The limits are the kernel's. Exceeding one declines, and the
     // ordinary path then reports the error.
@@ -603,6 +645,8 @@ struct Machine {
         unsigned moved = 3; // operand of a shift
         long by = 0, mask = -1;
         nat other;
+        Product * place = nullptr;
+        std::vector<Word> const * known = nullptr;
         if (op == Mul || op == Div || op == Mod) {
             // Powers of two only move or drop bits.
             long e = exponent(y);
@@ -652,7 +696,12 @@ struct Machine {
         } else {
             bool pass = op == Add || op == Sub || op == Land || op == Lor || op == Xor;
             if (!pass && (x.shift || y.shift)) { st[0] = 0; return materialize({3, 4}, intact); }
-            switch (op) {
+            if (slow(op, x, y)) {
+                place = &product(op, x, y);
+                if (matches(*place, op, x, y)) known = &place->value;
+            }
+            if (known && known->empty()) { st[7] = immediate(0); return true; }
+            if (known) need = known->size(); else switch (op) {
             case Add: case Lor: case Xor: need = std::max(x.length, y.length) + 1; break;
             case Sub: need = x.length; break;
             case Land: need = std::min(x.length, y.length); break;
@@ -666,7 +715,12 @@ struct Machine {
                     if (a > nat(1) && k && nat_size_in_bytes(a) > g_nat_max_size / k) return false;
                     other = nat(nat_pow(a.raw(), b.raw()));
                 } else other = nat(nat_gcd(a.raw(), b.raw()));
-                if (other.is_small()) { st[7] = immediate(other.get_small_value()); return true; }
+                if (other.is_small()) {
+                    Word small = other.get_small_value();
+                    if (place) keep(*place, op, x, y, &small, small != 0);
+                    st[7] = immediate(small);
+                    return true;
+                }
                 need = nat_size_in_bytes(other) / sizeof(Word);
                 break;
             }
@@ -674,7 +728,7 @@ struct Machine {
             }
         }
         if (need > max + 2) return false;
-        st[6] += op == Mul || op == Div || op == Gcd || (op == Mod && mask < 0) ? need / 4 + std::min<size_t>(64, std::min(x.size, y.size)) * need / 16 : need / 4;
+        st[6] += known ? need / 4 : op == Mul || op == Div || op == Gcd || (op == Mod && mask < 0) ? need / 4 + std::min<size_t>(64, std::min(x.size, y.size)) * need / 16 : need / 4;
         size_t offset = Arena::none;
         Word shift = x.shift;
         if (!reserve(need >= Arena::wide ? Arena::wide + 1 : need + 2, need >= Arena::wide ? need : 0, intact)) return false;
@@ -692,7 +746,8 @@ struct Machine {
         auto copy = [&] { std::copy(x.data, x.data + x.size, out); n = x.size; };
         Limbs const & a = x.size >= y.size ? x : y;
         Limbs const & b = x.size >= y.size ? y : x;
-        switch (op) {
+        if (known) { std::copy(known->begin(), known->end(), out); n = need; }
+        else switch (op) {
         case Mul: if (b.size) { n = need; mpn_mul(out, a.data, a.size, b.data, b.size); } break;
         case Div: case Mod: {
             if (mask >= 0) {
@@ -716,6 +771,7 @@ struct Machine {
         }
         while (n && !out[n - 1]) --n;
         if (n > max) return false;
+        if (place && !known) keep(*place, op, x, y, out, n);
         if (n == 0) st[7] = immediate(0);
         else if (n == 1 && out[0] < (1ULL << 63)) st[7] = immediate(out[0]);
         else {
@@ -852,6 +908,8 @@ struct Machine {
     // may need the memory.
     void shrink() {
         forget();
+        std::vector<Product>().swap(products);
+        product_words = 0;
         kept = 0;
         for (Space * p : {&heap, &spare, &stack}) p->release();
         heap.resize(first_heap);
