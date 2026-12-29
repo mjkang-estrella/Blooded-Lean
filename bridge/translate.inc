@@ -649,11 +649,7 @@ Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
     return local_operand(dst, true);
 }
 
-// Some value congruent to v modulo m. Lean refuses numbers beyond a size limit.
-// The budget and the bound on exponents keep the exact values far below it.
-// The exact value must stay within Lean's size limit, or Lean would refuse it.
-// Exponents are bounded and a power never occurs inside the base of another
-// one, so all factors together have less than 32 * 63 * 2^16 bits.
+// The evaluated parts of a sum of products and powers.
 Compiler::Term Compiler::leaves(Block & b, Val const & v, unsigned & budget, bool powers) {
     std::vector<Val> args;
     Head h = expose(b, v, args, Mode::Peek);
@@ -667,24 +663,48 @@ Compiler::Term Compiler::leaves(Block & b, Val const & v, unsigned & budget, boo
     return r;
 }
 
-Operand Compiler::residue(Block & b, Term const & t, Operand const & m) {
+// The value of t. Closed parts are shared.
+Operand Compiler::exact(Block & b, Term const & t) {
     if (t.op == None) return t.value;
-    Operand x = residue(b, t.parts[0], m), y = residue(b, t.parts[1], m);
+    if (t.exact) return force(b, *t.exact);
     unsigned dst = b.next;
-    size_t next = 0;
-    if (t.op != Add) {
-        b.emit(ResidueOp); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y); b.operand(m);
-        next = b.code.size();
+    Operand x = exact(b, t.parts[0]), y = exact(b, t.parts[1]);
+    b.next = dst;
+    b.emit(Op); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y);
+    b.fresh();
+    return local_operand(dst, true);
+}
+
+// Some value congruent to t modulo m. All operations work on small numbers, or
+// else the exact value is computed as in Lean, which refuses numbers beyond a
+// size limit. Exponents are bounded and a power never occurs inside the base of
+// another one, so all small factors together have less than 32 * 63 * 2^16 bits.
+Operand Compiler::residue(Block & b, Term const & t, Operand const & m) {
+    std::function<bool(Term const &)> sum = [&](Term const & s) {
+        return s.op == None || (s.op == Add && sum(s.parts[0]) && sum(s.parts[1]));
+    };
+    if (sum(t)) return exact(b, t);
+    std::vector<size_t> refused;
+    size_t done = 0;
+    unsigned first = b.next;
+    std::function<Operand(Term const &)> reduce = [&](Term const & s) {
+        if (s.op == None) return s.value;
+        unsigned dst = b.next;
+        Operand x = reduce(s.parts[0]), y = reduce(s.parts[1]);
+        b.next = dst;
+        b.emit(ResidueOp); b.target(dst); b.emit(s.op); b.operand(x); b.operand(y); b.operand(m);
+        done = b.code.size();
+        b.label(done + 2);
+        refused.push_back(b.code.size());
         b.label(0);
-    }
-    Operand r = local_operand(dst, true);
-    // The machine can refuse. The exact value of a closed term is shared.
-    if (t.op != Add && t.exact) r = force(b, *t.exact);
-    else {
-        b.emit(Op); b.target(dst); b.emit(t.op); b.operand(x); b.operand(y);
         b.fresh();
-    }
-    if (t.op != Add) b.code[next] = b.code.size();
+        return local_operand(dst, true);
+    };
+    reduce(t);
+    for (size_t at : refused) b.code[at] = b.code.size();
+    b.next = first;
+    Operand r = exact(b, t);
+    b.code[done] = b.code.size();
     return r;
 }
 

@@ -429,6 +429,7 @@ struct Compiler {
     // Sums, products and powers of evaluated numbers.
     struct Term { int op; Operand value; std::vector<Term> parts; std::optional<Operand> exact = {}; };
     Term leaves(Block & b, Val const & v, unsigned & budget, bool powers);
+    Operand exact(Block & b, Term const & t);
     Operand residue(Block & b, Term const & t, Operand const & m);
     Operand atom(Block & b, Val const & v);
     bool cheap(Block & b, Val const & v, unsigned depth);

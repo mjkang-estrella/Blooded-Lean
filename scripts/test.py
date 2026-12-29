@@ -22,7 +22,8 @@ stuck = {"InvalidCastBinders", "InvalidStuckCast", "InvalidStuckNatBool", "Inval
 partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque", "QuotCast", "RawRec",
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
                    "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
-                   "InvalidKnownShape", "CastCost", "InvalidCastScope"}
+                   "InvalidKnownShape", "CastCost", "InvalidCastScope",
+                   "InvalidResidueLimits"}
 # Programs that the kernel's own reduction finishes sooner.
 outrun = {"Trial"}
 
