@@ -4,19 +4,91 @@
  #include "kernel/for_each_fn.h"
  #include "kernel/quot.h"
  #include "kernel/inductive.h"
-+#include "adapter.hpp" // Blooded-Lean: optional Nat reducer
++#include "profile.hpp" // Blooded-Lean: optional Nat reducer
  
  namespace lean {
  static name * g_kernel_fresh = nullptr;
-@@ -362,6 +363,7 @@
+@@ -361,11 +362,6 @@
+     return infer_type_core(e, true);
  }
  
- expr type_checker::check(expr const & e, names const & lps) {
-+    blooded::CheckTimer timer;
-     flet<names const *> updt(m_lparams, &lps);
+-expr type_checker::check(expr const & e, names const & lps) {
+-    flet<names const *> updt(m_lparams, &lps);
+-    return infer_type_core(e, false);
+-}
+-
+ expr type_checker::check_ignore_undefined_universes(expr const & e) {
+     flet<names const *> updt(m_lparams, nullptr);
      return infer_type_core(e, false);
+@@ -391,6 +387,7 @@
+ /** \brief Apply normalizer extensions to \c e.
+     If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
+ optional<expr> type_checker::reduce_recursor(expr const & e, bool cheap_rec, bool cheap_proj) {
++    blooded::Scope measure(blooded::recursor);
+     if (env().is_quot_initialized()) {
+         if (optional<expr> r = quot_reduce_rec(e, [&](expr const & e) { return whnf(e); })) {
+             return r;
+@@ -466,6 +463,7 @@
+     If `cheap == true`, then we don't perform delta-reduction when reducing major premise of recursors and projections.
+     We also do not cache results. */
+ expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
++    blooded::Scope measure(blooded::core);
+     scope_rec_depth guard;
+     check_system("type checker: whnf", /* do_check_interrupted */ true);
+ 
+@@ -489,8 +487,10 @@
+ 
+     // check cache
+     auto it = m_st->m_whnf_core.find(e);
+-    if (it != m_st->m_whnf_core.end())
++    if (it != m_st->m_whnf_core.end()) {
++        if (blooded::trace) ++blooded::local.hits;
+         return it->second;
++    }
+ 
+     // do the actual work
+     expr r;
+@@ -513,6 +513,7 @@
+         expr f0 = get_app_rev_args(e, args);
+         expr f = whnf_core(f0, cheap_rec, cheap_proj);
+         if (is_lambda(f)) {
++            if (blooded::trace) ++blooded::local.beta;
+             unsigned m = 1;
+             unsigned num_args = args.size();
+             while (is_lambda(binding_body(f)) && m < num_args) {
+@@ -524,6 +525,7 @@
+                           cheap_rec, cheap_proj);
+         } else if (f == f0) {
+             if (auto r = reduce_recursor(e, cheap_rec, cheap_proj)) {
++                if (blooded::trace) ++blooded::local.iota;
+                 if (m_diag) {
+                     auto f = get_app_fn(e);
+                     if (is_constant(f))
+@@ -587,6 +589,7 @@
+ 
+ /* Unfold head(e) if it is a constant */
+ optional<expr> type_checker::unfold_definition(expr const & e) {
++    blooded::Scope measure(blooded::unfold);
+     if (is_app(e)) {
+         expr f0 = get_app_fn(e);
+         if (auto f  = unfold_definition_core(f0)) {
+@@ -648,6 +651,7 @@
+     if (!is_nat_lit_ext(arg2)) return none_expr();
+     nat v1 = get_nat_val(arg1);
+     nat v2 = get_nat_val(arg2);
++    blooded::Scope measure(blooded::arithmetic);
+     nat r(f(v1.raw(), v2.raw()));
+     // `add`/`sub`/`mul` can accumulate large numerals in a recursor loop. Their
+     // operands are already bounded, so computing `r` is cheap; reject once the
+@@ -700,6 +704,7 @@
  }
-@@ -714,20 +716,20 @@
+ 
+ optional<expr> type_checker::reduce_nat(expr const & e) {
++    blooded::Scope measure(blooded::natural);
+     unsigned nargs = get_app_num_args(e);
+     if (nargs == 1) {
+         expr const & f = app_fn(e);
+@@ -714,26 +719,38 @@
      } else if (nargs == 2) {
          expr const & f = app_fn(app_fn(e));
          if (!is_constant(f)) return none_expr();
@@ -45,4 +117,69 @@
 +        if (f == *g_nat_shiftRight) return reduce_bin_nat_op(blooded::operation<13>(lean_nat_shiftr), e);
      }
      return none_expr();
++}
++
++#include "fold.inc"
++#include "specialize.inc"
++
++expr type_checker::check(expr const & e, names const & lps) {
++    blooded::CheckTimer timer;
++    specialize::Cache cache{this};
++    flet<specialize::Cache *> install(specialize::current, &cache);
++    flet<names const *> updt(m_lparams, &lps);
++    return infer_type_core(e, false);
  }
+ 
+ /** \brief Put expression \c t in weak head normal form */
+ expr type_checker::whnf(expr const & e) {
++    blooded::Scope measure(blooded::whnf);
+     // Do not cache easy cases
+     switch (e.kind()) {
+     case expr_kind::BVar:  case expr_kind::Sort: case expr_kind::MVar: case expr_kind::Pi:
+@@ -753,11 +770,25 @@
+ 
+     // check cache
+     auto it = m_st->m_whnf.find(e);
+-    if (it != m_st->m_whnf.end())
++    if (it != m_st->m_whnf.end()) {
++        if (blooded::trace) ++blooded::local.hits;
+         return it->second;
+-
++    }
++
++    if (blooded::mode != blooded::Mode::original && !fold::active) {
++        if (auto r = specialize::run(*this, e)) {
++            m_st->m_whnf.insert(mk_pair(e, *r));
++            return *r;
++        }
++    }
+     expr t = e;
+     while (true) {
++        if (blooded::mode != blooded::Mode::original && !fold::active &&
++            fold::candidate(t)) {
++            auto r = fold::run(*this, t);
++            m_st->m_whnf.insert(mk_pair(e, r));
++            return r;
++        }
+         expr t1 = whnf_core(t);
+         if (auto v = reduce_native(env(), t1)) {
+             m_st->m_whnf.insert(mk_pair(e, *v));
+@@ -1323,6 +1354,9 @@
+     mark_persistent(g_bool_true->raw());
+     g_eager_reduce = new name{"eagerReduce"};
+     g_dont_care    = new_persistent_expr_const("dontcare");
++    fold::nat_type = new_persistent_expr_const("Nat");
++    fold::rec = new expr(mk_constant(name{"Nat", "rec"}, levels{mk_level_one()}));
++    mark_persistent(fold::rec->raw());
+     g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
+     g_nat_succ     = new_persistent_expr_const({"Nat", "succ"});
+     g_nat_add      = new_persistent_expr_const({"Nat", "add"});
+@@ -1351,6 +1385,8 @@
+     delete g_eager_reduce;
+     delete g_dont_care;
+     delete g_nat_succ;
++    delete fold::rec;
++    delete fold::nat_type;
+     delete g_nat_zero;
+     delete g_nat_add;
+     delete g_nat_sub;

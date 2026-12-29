@@ -2,10 +2,13 @@
 
 Lean 4.33.1 decides which expressions qualify for primitive Nat reduction.
 The patch changes the binary operation callback after both operands have been
-normalized. It leaves the reduction and type checking rules in Lean's hands.
+normalized. In addition, two optional [recursive shortcuts](reduction.md)
+can supply a value directly to the weak-head normalization cache. The
+recognizers, compilers, bytecode interpreters and their bindings all become
+trusted in blood mode. In shadow mode the original reduction is authoritative.
 
-The bridge passes unsigned integers by value. No object lifetime crosses the
-language boundary. A foreign thread registers with the Blood runtime on its
+The bridge passes integers and borrows instruction arrays for one call.
+Lean retains ownership of all expressions. A foreign thread registers with the Blood runtime on its
 first eligible call and leaves on thread exit. Inputs below 2³¹ imply a product
 below 2⁶². All nine operations fit in a Lean immediate on this host. The
 returned word is the answer plus one, so a legitimate zero cannot be mistaken
@@ -18,16 +21,26 @@ original answer wins, even on disagreement. In blood mode such an error could
 allow a false theorem. The independent run with official Lean must start from
 trusted upstream imports and the original source.
 
+Optimized evaluations consume heartbeats according to the number of
+instructions. The charge, recursion depth and cancellation timing can differ
+from Lean's normal reduction. Compilation or a check may itself exhaust the
+budget. These exceptions propagate. A successful comparison does not guarantee
+that tight resource limits produce identical outcomes.
+
 ## Regression coverage
 
 - Blood tests cover boundary arithmetic and declines.
 - The source tests cover all opcodes, large operand fallback, definitional
   equality, rejection of a false equality and 216 seeded arithmetic examples.
 - A 4,096-element list exercises repeated reduction through `decide +kernel`.
+- Recursive tests cover chunk boundaries, intermediate overflow, a custom
+  addition instance, fixed-list reuse, distinct tables, unsupported branching,
+  24 seeded recurrences and deliberately false theorems.
 - A separate test executable links a deliberately faulty C substitute. It
   returns 92 for 13 × 7. Shadow must report disagreement and reject the proof.
   The second run simulates a trap with a nonzero answer and checks that the
-  original C++ rejection survives in blood mode.
+  original C++ rejection survives in blood mode. The same protocol exercises
+  erroneous fold and list results.
 
 The test suite checks observable behavior. It provides no proof of soundness
 and does not exhaust the input space. A crash, memory corruption or nontermination

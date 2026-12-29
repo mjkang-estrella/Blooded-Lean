@@ -8,3 +8,10 @@ int32_t blood_last_trap_code(void) { return getenv("INJECT_TRAP") ? 1 : 0; }
 uint64_t blooded_nat(uint32_t op, uint64_t x, uint64_t y) {
     return op == 2 && x == 13 && y == 7 ? 92 + 1 : 0;
 }
+/* These give precisely the wrong answers in the two recursive negative controls. */
+uint64_t blooded_fold(const uint64_t *code, size_t len, uint64_t start, uint64_t count, uint64_t seed) {
+    return seed + count + 2;
+}
+uint64_t blooded_eval(const uint64_t *code, size_t len, uint64_t input) {
+    return 91;
+}

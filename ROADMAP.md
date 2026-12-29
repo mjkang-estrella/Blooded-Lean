@@ -10,13 +10,13 @@
 
 ## Before expanding the trusted surface
 
-- [ ] Profile time inside argument normalization, recursion, cache lookup and
-      arithmetic separately. Count both operations and time spent in each group.
-- [ ] Select a larger reduction boundary only if measurements justify it.
-      Preserve heartbeat and numeral size limits, cancellation and expression sharing.
+- [x] Measure normalization, recursor dispatch, unfolding and arithmetic time.
+- [x] Batch supported Nat.rec steps and reuse partially evaluated list programs.
+- [ ] Measure cache lookup time separately and isolate instrumentation overhead.
+- [ ] Test stricter heartbeat and depth limits and cancellation during active reductions.
 - [ ] Replay complete A038098, A256544 and Erdős–Moser proofs and an ordinary
       Mathlib corpus on identical hardware, imports and thread settings.
-- [ ] Test invalid inputs, interrupted runs and multiple Lean worker counts.
+- [x] Test false recursive proofs, runtime error fallback and overloaded operators.
 - [ ] Keep default verification on the official toolchain. Investigate any
       disagreement before expanding coverage.
 

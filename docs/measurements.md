@@ -1,4 +1,4 @@
-# Measuring the first kernel path
+# Kernel measurements
 
 Measurements on 2026-12-29 used Linux x86-64, AMD Ryzen AI Max+ 395,
 Lean 4.33.1, Blood 0.0.26, and two Lean threads. The machine was shared
@@ -43,7 +43,7 @@ used 899,325 Blood results. Both took the original path for 446,022 larger
 operand pairs. The original mode recorded 280 check calls and about 19.47
 summed seconds in those calls.
 
-## Wall-clock runs
+## Scalar-only baseline
 
 The timing script warms each mode once and reverses their order on alternate
 runs. It launches one process per measurement and includes imports. Both modes
@@ -61,6 +61,42 @@ self-contained arithmetic example also showed similar medians across six
 runs per mode (0.422 s original, 0.419 s blood). Running it with profiling
 shows 12,288 Blood operations and no fallbacks.
 
-The next experiment should measure time spent normalizing arguments and
-unfolding recursive definitions. The operation count alone cannot tell how
-much of the elapsed time is available to accelerate.
+## Recursive reductions
+
+The baseline trace recorded 40,448,278 calls to the normalization core,
+10,475,921 beta-reduction groups and 1,448,663 successful recursor or
+quotient reductions. The arithmetic callback section accounted for about
+43 ms of instrumented time, compared with 15.90 s in the normalization core.
+This motivated eliminating repeated expression work across calls.
+
+Using the same proof prefix, the list compiler produced two programs. Blood
+evaluated them 6,400 times. The separate shadow run compared all 6,400
+results and 899,325 scalar operations with no mismatch or runtime trap.
+The optimized run recorded 2,490,879 normalization core calls and 108,284
+successful recursor or quotient reductions. This workload used the list
+path and no Nat.rec folds. The Nat.rec path has its own benchmark.
+
+| Timed input | Pairs | Original median (s) | Blood median (s) | Median paired speedup |
+| --- | ---: | ---: | ---: | ---: |
+| [A038098 prefix](../benchmarks/results/2026-12-29-sunblock-recursive.jsonl) | 2 | 34.449 | 7.692 | 4.48× |
+| [Nat.rec](../benchmarks/results/2026-12-29-recursion-recursive.jsonl) | 6 | 0.377 | 0.167 | 2.24× |
+| [Weighted list](../benchmarks/results/2026-12-29-weightedlist-recursive.jsonl) | 6 | 0.486 | 0.184 | 2.64× |
+| [Scalar arithmetic](../benchmarks/results/2026-12-29-arithmetic-recursive.jsonl) | 6 | 0.389 | 0.397 | 0.98× |
+
+The two A038098 pairs were 36.865 vs 8.310 seconds and 32.033 vs 7.073 seconds.
+Each ratio uses the two wall times of that pair. No tracing was enabled.
+The [separate profiles](../benchmarks/results/2026-12-29-sunblock-profile.json)
+were run with both counters and timers. The original trace was captured
+before adding the new paths. The timed comparison uses the same final binary
+for both modes. The scalar control was about 2% slower on this run.
+
+The results are specific to the measured input shapes. They do not establish
+an overall speedup for the full A038098 proof or Mathlib. For a local check,
+run the following commands after building.
+
+```sh
+scripts/benchmark.py benchmarks/Recursion.lean --pairs 6
+scripts/benchmark.py benchmarks/WeightedList.lean --pairs 6
+scripts/benchmark.py benchmarks/Arithmetic.lean --pairs 6
+BLOODED_TRACE=1 BLOODED_PROFILE=1 BLOODED_KERNEL=shadow ./blooded-lean -j2 benchmarks/Recursion.lean
+```

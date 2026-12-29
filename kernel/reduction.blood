@@ -1,0 +1,94 @@
+namespace blooded
+
+// A postorder program for the two binders of a Nat.rec step. Instructions
+// 0..13 reuse the Nat ABI. 14 pushes the index, 15 the accumulator, and
+// 16+k a literal k. Invalid programs or large intermediates decline.
+priv fn step(code: [u64], index: u64, acc: u64) -> Option<u64> {
+    let stack: [u64; 32] = [0; 32]
+    let top: u64 = 0
+    for word in code {
+        if word >= 14 {
+            if top == 32 || word >= 2147483664 { return .None }
+            stack[top] = if word == 14 { index } else if word == 15 { acc } else { word - 16 }
+            top += 1
+        } else {
+            if top < 2 { return .None }
+            let .Some(n) = small_operation(word.to_u32(), stack[top - 2], stack[top - 1]) else { return .None }
+            if n >= 2147483648 { return .None }
+            top -= 1
+            stack[top - 1] = n
+        }
+    }
+    if top == 1 { .Some(stack[0]) } else { .None }
+}
+
+// Chunking bounds the delay before Lean's next cancellation/budget check.
+@export("blooded_fold")
+pub fn fold(code: [u64], start: u64, count: u64, seed: u64) -> u64 {
+    if code.len() == 0 || code.len() > 64 || count == 0 || count > 256 { return 0 }
+    if seed >= 2147483648 || start > 65536 || start + count > 65536 { return 0 }
+    let acc = seed
+    for i in start..(start + count) {
+        let .Some(v) = step(code, i, acc) else { return 0 }
+        acc = v
+    }
+    acc + 1
+}
+
+test "fold uses the absolute index across chunks" {
+    let sum: [u64; 3] = [15, 14, 0]
+    assert fold(sum[0..3], 0, 10, 0) == 46
+    assert fold(sum[0..3], 10, 10, 45) == 191
+    let complex: [u64; 7] = [15, 14, 18, 2, 0, 23, 7]
+    assert fold(complex[0..7], 0, 10, 0) == 7
+}
+
+test "decline malformed programs, overflow and excess work" {
+    let bad: [u64; 5] = [0, 15, 15, 2, 3]
+    assert fold(bad[0..1], 0, 1, 1) == 0
+    assert fold(bad[1..3], 0, 1, 1) == 0
+    assert fold(bad[1..4], 0, 1, 65536) == 0
+    assert fold(bad[1..2], 0, 257, 0) == 0
+    assert fold(bad[1..2], 65536, 1, 0) == 0
+    let unsupported: [u64; 3] = [14, 15, 3]
+    assert fold(unsupported[0..3], 0, 2, 1) == 0
+}
+
+// Specialized arithmetic left by symbolic reduction of a closed list spine.
+// The input is a single natural number. Visit the right subtree first so a
+// right-associated sum uses constant stack space. No unchecked wraparound.
+@export("blooded_eval")
+pub fn evaluate(code: [u64], input: u64) -> u64 {
+    let bound: u64 = 4611686018427387904
+    if input >= bound || code.len() > 2048 { return 0 }
+    let stack: [u64; 64] = [0; 64]
+    let top: u64 = 0
+    for word in code {
+        if word >= 14 {
+            if top == 64 || word == 15 || word >= bound + 16 { return 0 }
+            stack[top] = if word == 14 { input } else { word - 16 }
+            top += 1
+        } else {
+            if top < 2 { return 0 }
+            let a = stack[top - 1]
+            let b = stack[top - 2]
+            if word == 2 && b != 0 && a > (bound - 1) / b { return 0 }
+            let .Some(v) = small_operation(word.to_u32(), a, b) else { return 0 }
+            if v >= bound { return 0 }
+            top -= 1
+            stack[top - 1] = v
+        }
+    }
+    if top == 1 { stack[0] + 1 } else { 0 }
+}
+
+test "specialized expression operand order and large intermediate guard" {
+    // (input % 5) * 10000000000 + 7
+    let xs: [u64; 7] = [23, 10000000016, 21, 14, 7, 2, 0]
+    assert evaluate(xs[0..7], 12) == 20000000008
+    let mul: [u64; 3] = [14, 14, 2]
+    assert evaluate(mul[0..3], 2147483648) == 0
+    let sub: [u64; 3] = [19, 14, 1]
+    assert evaluate(sub[0..3], 2) == 1
+    assert evaluate(sub[0..3], 7) == 5
+}

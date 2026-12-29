@@ -1,8 +1,8 @@
 namespace blooded
 
 // Adapted from BLean kernel/natural.blood, Apache-2.0 (see NOTICE).
-// Keep BLean's opcode numbering and enforce its operand bounds at the ABI.
-priv fn small_operation(op: u32, p: u64, q: u64) -> Option<u64> {
+// Each caller must bound addition and multiplication before dispatch.
+pub fn small_operation(op: u32, p: u64, q: u64) -> Option<u64> {
     match op {
         0 => .Some(p + q),
         1 => .Some(if p < q { 0 } else { p - q }),

@@ -26,6 +26,7 @@ if args.stock:
 def measure(mode):
     env = os.environ.copy()
     env.pop("BLOODED_PROFILE", None)
+    env.pop("BLOODED_TRACE", None)
     env["BLOODED_KERNEL"] = mode
     env["LEAN_PATH"] = os.pathsep.join(filter(None, [env.get("LEAN_PATH"), str(home / "lib/lean")]))
     exe = home / "bin/lean" if mode == "stock" else root / ".build/blooded-lean"

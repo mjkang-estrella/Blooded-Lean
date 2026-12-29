@@ -23,13 +23,17 @@ static const bool profile = std::getenv("BLOODED_PROFILE") != nullptr;
 
 struct Stats {
     std::atomic<unsigned long> checks{}, check_ns{}, eligible{}, delegated{}, compared{},
-        fallback{}, traps{}, mismatches{};
+        fallback{}, traps{}, mismatches{}, fold_compared{}, fold_delegated{}, fold_steps{}, fold_fallback{},
+        plans{}, plan_declined{}, eval_delegated{}, eval_compared{}, eval_declined{};
     ~Stats() {
         if (profile)
             std::fprintf(stderr, "blooded checks=%lu check_ns=%lu eligible=%lu delegated=%lu "
-                "compared=%lu fallback=%lu traps=%lu mismatches=%lu\n",
+                "compared=%lu fallback=%lu traps=%lu mismatches=%lu fold_compared=%lu fold_delegated=%lu fold_steps=%lu fold_fallback=%lu "
+                "plans=%lu plan_declined=%lu eval_delegated=%lu eval_compared=%lu eval_declined=%lu\n",
                 checks.load(), check_ns.load(), eligible.load(), delegated.load(),
-                compared.load(), fallback.load(), traps.load(), mismatches.load());
+                compared.load(), fallback.load(), traps.load(), mismatches.load(),
+                fold_compared.load(), fold_delegated.load(), fold_steps.load(), fold_fallback.load(),
+                plans.load(), plan_declined.load(), eval_delegated.load(), eval_compared.load(), eval_declined.load());
     }
 };
 static Stats stats;
