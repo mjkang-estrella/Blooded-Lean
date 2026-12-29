@@ -63,7 +63,8 @@ namespace blooded
 
 // st: 0 mode (0 execute at pc, 1 enter value, 2 return value), 1 pc, 2 value,
 // 3 stack pointer, 4 heap pointer, 5 live registers, 6 time in instructions,
-// 7 requested global or large result, 10 arithmetic opcode, 11 words needed,
+// 7 requested global or large result, 8 time for long numbers, 9 time in finished
+// comparisons, which includes long numbers, 10 arithmetic opcode, 11 words needed,
 // 13 evicted entries,
 // 14 drop unused entries: 1 of sites that rarely hit, 2 of all sites,
 // 15 budget of a comparison,
@@ -898,7 +899,17 @@ priv fn digest(code: [u64], glob: [u64], heap: [u64], big: [u64], mut st: [u64],
         return x
     }
     let l = limbs(code, heap, x)
-    if l != 0 { return mix(mix(l, limb(code, heap, big, x, 0)), limb(code, heap, big, x, l - 1)) }
+    if l != 0 {
+        // All digits, or some of a long number.
+        let step = (l >> 2) + 1
+        let h = mix(l, limb(code, heap, big, x, l - 1))
+        let i: u64 = 0
+        while i + 1 < l {
+            h = mix(h, limb(code, heap, big, x, i))
+            i += step
+        }
+        return h
+    }
     if (x & 7) != 0 { return 0 }
     let p = x >> 3
     let h = shape_of(heap[p])
@@ -1490,7 +1501,11 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                         } else if (o == 6 || o == 7) && compare(code, heap, big, x, y) == 0 {
                             r = if o == 6 { 1 } else { x }
                         } else { r = short(code, heap, big, mut st, o, x, y) }
-                        if r != 0 { now += (limbs(code, heap, x) + limbs(code, heap, y)) >> 4 } else {
+                        if r != 0 {
+                            let c = (limbs(code, heap, x) + limbs(code, heap, y)) >> 4
+                            now += c
+                            if st[28] == 0 { st[8] += c }
+                        } else {
                             let need = large_size(code, heap, o, x, y)
                             if need == 0 {
                                 st[10] = o
@@ -1501,6 +1516,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                                 return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
                             }
                             now += need >> 2
+                            if st[28] == 0 { st[8] += need >> 2 }
                             r = large(code, mut heap, big, mut regs[256..512], o, x, y, hp)
                             if r == 0 { return 0 }
                             if (r & 1) == 0 { hp += size_of(heap[r >> 3]) + 1 }
@@ -1631,7 +1647,11 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     let y = operand(regs, code[pc + 4])
                     if dst > top || dst >= 256 || limbs(code, heap, x) == 0 || limbs(code, heap, y) == 0 { return 0 }
                     let c = compare(code, heap, big, x, y)
-                    now += limbs(code, heap, x) >> 4
+                    let cost = limbs(code, heap, x) >> 4
+                    if cost != 0 {
+                        now += cost
+                        if st[28] == 0 { st[8] += cost }
+                    }
                     let yes = if code[pc + 2] == 4 { c == 1 } else { c < 2 }
                     regs[dst] = if yes { code[pc + 5] } else { code[pc + 6] }
                     if dst == top { top += 1 }
@@ -1644,7 +1664,9 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     if st[30] == 0 || x != st[30] || y != st[31] {
                         st[15] = SAME_BUDGET
                         r = same(code, glob, heap, big, mut st, x, y, 64)
-                        now += (SAME_BUDGET - st[15]) >> 1
+                        let cost = (SAME_BUDGET - st[15]) >> 1
+                        now += cost
+                        if st[28] == 0 { st[9] += cost }
                         if r == 1 && (x & 7) == 0 && (y & 7) == 0 {
                             st[30] = x
                             st[31] = y
@@ -1652,7 +1674,10 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     }
                     if r == 0 { return save(mut st, now, 0, pc, 0, sp, hp, top, 7) }
                     if r == 1 {
-                        if st[28] != 0 && st[29] == sp { st[28] = 0 }
+                        if st[28] != 0 && st[29] == sp {
+                            if now > st[28] { st[9] += now - st[28] }
+                            st[28] = 0
+                        }
                         pc += 4
                     } else {
                         // Evaluate a suspended part, then start again.

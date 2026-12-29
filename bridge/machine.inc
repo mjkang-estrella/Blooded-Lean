@@ -209,9 +209,10 @@ struct Machine {
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
     long credit = 1L << 26;          // steps that declined runs may still waste
+    long cast_credit = 1L << 29;     // steps that runs may spend mostly on comparisons
     size_t trial_cost = 0;           // heartbeats of a successful trial
     Word work = 0;                   // steps charged for translation
-    Word aside = 0;                  // part of st[6] that Lean would not count as reductions
+    Word aside = 0;                  // part of st[6] for translation, collections and GMP
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
 
     explicit Machine(environment const & e): env(e), regs(512, 1) {
@@ -848,8 +849,7 @@ struct Machine {
         count(stats.collections, 1);
         count(stats.copied_words, live);
         kept = live;
-        st[6] += live / 4;
-        aside += live / 4;
+        pass(live / 4);
         if (blooded::profile) {
             unsigned long seen = stats.peak_words.load();
             while (seen < used && !stats.peak_words.compare_exchange_weak(seen, used)) {}
@@ -957,6 +957,17 @@ struct Machine {
         std::cerr << "\n";
     }
 
+    // Lean counts reductions. It does no work for long numbers, translation and
+    // collections, and it may see that two terms agree without computing them.
+    Word comparing() const { return st[9] + (st[28] && st[6] > st[28] ? st[6] - st[28] : 0); }
+    Word free() const { return aside + st[8] + comparing(); }
+    void pass(Word time) {
+        st[6] += time;
+        if (!st[28]) aside += time;
+    }
+    // Time for comparisons beyond half of the other time.
+    static Word excess(Word all, Word compared) { return compared - std::min(compared, (all - compared) / 2); }
+
     // Lean's own reduction with a small budget. It ends early on some programs
     // that take long here, for example if it recognizes more repeated calls.
     // Fresh caches keep the memory of a failed trial from staying around. Long
@@ -983,10 +994,11 @@ struct Machine {
     // reduction was faster, the run is not finished but there is a result.
     optional<expr> attempt(expr const & e, char const * & reason, bool & intact, bool & finished, std::optional<size_t> limit) {
         Word begin = st[6];
-        auto heartbeats = [&, start = aside] { return (st[6] - begin - (aside - start)) / steps_per_heartbeat; };
+        auto heartbeats = [&, start = free()] { return (st[6] - begin - (free() - start)) / steps_per_heartbeat; };
         unsigned g;
         try { g = global(e); } catch (Unsupported &) { return none_expr(); }
-        st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0; st[28] = 0;
+        st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0;
+        Word compared = comparing();
         double started = processor_time(), next_trial = first_trial;
         unsigned turns = 0;
         while (true) {
@@ -1005,7 +1017,7 @@ struct Machine {
             }
             if (st[6] - begin > max_time) { reason = "step limit"; return none_expr(); }
             // Lean may see that two terms agree without computing them.
-            if (st[28] && st[6] > st[28] + cast_time + (st[28] - begin) / 2) { reason = "long comparison"; return none_expr(); }
+            if (excess(st[6] - begin, comparing() - compared) > cast_time) { reason = "long comparison"; return none_expr(); }
             if (limit && heartbeats() > *limit) { reason = "heartbeats"; return none_expr(); }
             if ((status == 2 || ++turns % 64 == 0) && next_trial <= last_trial) {
                 double spent = processor_time() - started;
@@ -1018,8 +1030,7 @@ struct Machine {
             if (status == 3) {
                 compile(st[7]);
                 if (sites && memo.empty()) memo.clear(memo_sites + first_memo);
-                st[6] += 256 + work;
-                aside += 256 + work;
+                pass(256 + work);
                 work = 0;
             } else if (status == 4) {
                 if (!collect(intact)) { reason = "heap limit"; full = true; return none_expr(); }
@@ -1027,9 +1038,13 @@ struct Machine {
                 if (stack.size() >= max_stack) { reason = "stack limit"; full = true; return none_expr(); }
                 stack.resize(stack.size() * 2);
             } else if (status == 6) {
-                Word before = st[6] - aside;
+                // This can include collections.
+                Word before = st[6], earlier = aside;
                 bool done = large_operation(intact);
-                aside = st[6] - before;
+                Word cost = st[6] - before;
+                st[6] = before;
+                aside = earlier;
+                pass(cost);
                 if (!done) {
                     reason = "large operation";
                     if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); }
@@ -1045,7 +1060,8 @@ struct Machine {
     optional<expr> run(expr const & e) {
         if (credit <= 0) return none_expr();
         if (!blooded::ready()) { count(stats.traps); return none_expr(); }
-        Word begin = st[6], start = aside;
+        st[28] = 0;
+        Word begin = st[6], start = free(), compared = comparing();
         std::optional<size_t> limit;
         if (size_t max = get_max_heartbeat()) limit = max - std::min(max, heartbeats());
         optional<expr> r;
@@ -1075,7 +1091,10 @@ struct Machine {
             Word again = std::min(spent, lost);
             lost -= again;
             credit -= static_cast<long>(again);
-            if (limit && blooded::mode == blooded::Mode::blood) charge((spent - (aside - start)) / steps_per_heartbeat);
+            if (limit && blooded::mode == blooded::Mode::blood) charge((spent - std::min(spent, free() - start)) / steps_per_heartbeat);
+            // Many short comparisons take as much time as a long one.
+            cast_credit -= static_cast<long>(excess(spent, comparing() - compared));
+            if (cast_credit <= 0) credit = 0;
         } else if (r) {
             // The next terms are probably of the same kind.
             credit = 0;

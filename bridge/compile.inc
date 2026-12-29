@@ -229,6 +229,7 @@ struct Compiler {
         if (get_loose_bvar_range(e) <= i) return 0;
         if (budget == 0) return 2;
         --budget;
+        check_stack("blooded: compile");
         unsigned n = 0;
         switch (e.kind()) {
         case expr_kind::BVar: return bvar_idx(e) == nat(i) ? 1 : 0;

@@ -544,7 +544,9 @@ void Compiler::hoist(Block & b, Val const & v, unsigned depth) {
     if (range > 40) return;
     for (int env = v.env; range > 0 && env >= 0; --range, env = envs[env].parent) {
         spend();
-        if (has_loose_bvar(v.e, get_loose_bvar_range(v.e) - range)) hoist(b, Val(envs[env].value), depth + 1);
+        unsigned budget = 2000, n = occurrences(v.e, get_loose_bvar_range(v.e) - range, budget);
+        walked += 2000 - budget;
+        if (n) hoist(b, Val(envs[env].value), depth + 1);
     }
 }
 
@@ -614,7 +616,9 @@ Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
             std::vector<Val> inner;
             Head h = expose(b, side ? y : x, inner, Mode::Peek);
             if (h.kind != Kind::Prim || h.info->op != Shr) continue;
-            Operand a = strict(b, inner[1]), k = strict(b, inner[0]), mask = strict(b, side ? x : y);
+            // Like Lean, reach a stuck first operand before anything else.
+            Operand first = side ? strict(b, x) : Operand();
+            Operand a = strict(b, inner[1]), k = strict(b, inner[0]), mask = side ? first : strict(b, y);
             unsigned dst = b.next;
             b.emit(WindowOp); b.target(dst); b.operand(a); b.operand(k); b.operand(mask);
             size_t next = b.code.size();
