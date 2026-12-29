@@ -97,7 +97,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             switch (info.kind) {
             case Constant_::Definition:
                 if (args.size() >= info.arity && inlines && (info.inlined ||
-                        std::any_of(args.begin(), args.end(), [&](Val const & a) { return fragile(a); }))) {
+                        std::count_if(args.begin(), args.end(), [&](Val & a) { return unfinished(b, a); }))) {
                     --inlines;
                     v = {-1, m.instance(info, e), -1};
                     continue;
@@ -407,6 +407,15 @@ Val Compiler::structure(Block & b, expr const & ctor, unsigned params, std::vect
     return variable(bindings.size() - 1);
 }
 
+bool Compiler::unfinished(Block & b, Val & v) {
+    if (!fragile(v)) return false;
+    std::vector<Val> args;
+    Head h = expose(b, v, args, Mode::Peek);
+    if (h.kind != Kind::Variable || !args.empty() || fragile(h.val)) return true;
+    v = h.val;
+    return false;
+}
+
 std::optional<Val> Compiler::constructor(Block & b, Val v) {
     expr const & f = get_app_fn(v.e);
     if (!is_app(v.e) || !is_constant(f)) return {};
@@ -681,6 +690,33 @@ bool Compiler::cheap(Block & b, Val const & v, unsigned depth) {
     if (h.kind != Kind::Prim || h.info->op == Beq || h.info->op == Ble || h.info->op == Pow || h.info->op == Gcd) return false;
     for (auto const & a : args) if (!cheap(b, a, depth + 1)) return false;
     return true;
+}
+
+// A definition that waits for more arguments is a value like a function and can
+// be expanded where it gets them. The arguments it has are named. The step
+// function of a structural recursion with parameters has this form.
+std::optional<Val> Compiler::waiting(Block & b, Val const & v) {
+    expr const * f = &v.e;
+    unsigned n = 0;
+    for (; is_app(*f); f = &app_fn(*f)) ++n;
+    if (!n || !is_constant(*f)) return {};
+    Constant_ const & info = m.constant(const_name(*f));
+    if (info.kind != Constant_::Definition || info.op != None || n >= info.arity) return {};
+    std::vector<Val> args;
+    bool named = true;
+    for (expr const * e = &v.e; is_app(*e); e = &app_fn(*e)) {
+        Val a = closure(app_arg(*e), v.env);
+        args.push_back(delay(b, a, false));
+        named = named && args.back() == a;
+    }
+    if (named) return v; // loops are recognized by their step functions
+    int env = -1;
+    expr e = *f;
+    for (unsigned i = n; i-- > 0;) {
+        env = extend(env, args[i]);
+        e = mk_app(e, mk_bvar(nat(i)));
+    }
+    return Val{-1, e, env};
 }
 
 // An operand for a value that may never be needed.

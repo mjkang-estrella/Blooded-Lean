@@ -38,7 +38,8 @@ namespace blooded
 // on it to share repeated calls. `memo` recovers this for function calls and
 // for suspended calls (AP objects), whose header holds the number of the call
 // site plus one in bits 8 to 20. The table starts with two counters for each
-// site, completed misses | hits << 32, and continues with entries
+// site, completed misses | hits << 32, and the time of its last completed miss.
+// It continues with entries
 // [hash, key, value, site << 48 | cost << 1 | used] in sets of two.
 //
 // A key is an object [function, arguments..]. Suspended arguments and suspended
@@ -51,10 +52,11 @@ namespace blooded
 // knows, and tries once more. Collection moves objects and rehashes entries.
 //
 // A site that rarely hits stops using the table for a while, and likewise the
-// hash by structure, which has the second counter. Misses count on completion,
-// so the first descent of a deep recursion does not count against a site. Short
-// calls are not recorded, unless their result is an object, which may contain
-// suspensions.
+// hash by structure, which has the second counter. Misses count on completion.
+// Those of one descent of a recursion complete in a row and count little (1
+// instead of FRESH), because only later calls can use what they recorded.
+// Short calls are not recorded, unless their result is an object, which may
+// contain suspensions.
 //
 // Code of a function or suspension starts with [arity, captured count, self flag].
 // Registers hold the arguments, the captured values and then the closure.
@@ -82,9 +84,10 @@ priv const ERASED: u64 = 10
 priv const NAT_LIMIT: u64 = 9223372036854775808
 priv const SHORT: u64 = 1152921504606846976
 priv const MEMO_SITES: u64 = 4096
-priv const MEMO_TABLE: u64 = 8192
+priv const MEMO_TABLE: u64 = 12288
 priv const MEMO_SHORT: u64 = 128
-priv const TRIAL: u64 = 256
+priv const FRESH: u64 = 16
+priv const TRIAL: u64 = 4096
 priv const PAUSE: u64 = 8192
 priv const STATE: u64 = 32
 priv const SHAPE: u64 = 3
@@ -1011,7 +1014,7 @@ priv fn seal(h: u64, kind: u64) -> u64 { (((h ^ (h >> 32)) >> 3) << 3) | kind }
 @inline
 priv fn count_hit(mut memo: [u64], site: u64) {
     if memo[site] >= NAT_LIMIT { memo[site] = ((memo[site] >> 33) << 32) | ((memo[site] & 4294967295) >> 1) }
-    memo[site] += 4294967296
+    memo[site] += FRESH << 32
 }
 
 // Slot that holds this hash, or 0.
@@ -1129,14 +1132,14 @@ priv fn memo_match(code: [u64], glob: [u64], heap: [u64], big: [u64], memo: [u64
 @inline
 priv fn structural(memo: [u64], site: u64) -> bool {
     let c = memo[MEMO_SITES + site] & 4294967295
-    c < 64 || (memo[MEMO_SITES + site] >> 32) * 16 > c
+    c < 1024 || (memo[MEMO_SITES + site] >> 32) * 16 > c
 }
 
 @inline
 priv fn by_structure(mut memo: [u64], site: u64) -> bool {
     if structural(memo, site) { return true }
     let c = memo[MEMO_SITES + site] & 4294967295
-    memo[MEMO_SITES + site] = if c < 4096 { c + 1 } else { 0 }
+    memo[MEMO_SITES + site] = if c < 1024 + PAUSE { c + 1 } else { 0 }
     false
 }
 
@@ -1168,7 +1171,7 @@ priv fn in_use(memo: [u64], site: u64) -> bool {
 priv fn ask(mut memo: [u64], site: u64) -> bool {
     if in_use(memo, site) { return true }
     let c = memo[site] & 4294967295
-    memo[site] = if c < TRIAL + PAUSE { memo[site] + 1 } else { (TRIAL - 64) | ((TRIAL >> 4) << 32) }
+    memo[site] = if c < TRIAL + PAUSE { memo[site] + 1 } else { (TRIAL - 1024) | ((TRIAL >> 4) << 32) }
     false
 }
 
@@ -1235,7 +1238,7 @@ priv fn consult(code: [u64], glob: [u64], mut heap: [u64], big: [u64], mut memo:
     }
     if last && sp > 0 && (stack[sp - 1] & 31) == 21 {
         // At most one tail call per frame is recorded, so loops need no stack.
-        memo[site] += 1
+        memo[site] += FRESH
         return 0
     }
     let words = n + 1
@@ -1288,7 +1291,7 @@ priv fn hashes(code: [u64], glob: [u64], heap: [u64], big: [u64], mut st: [u64],
 // pointer, 0 if st[11] words are needed first.
 @inline(never)
 priv fn record(code: [u64], glob: [u64], mut heap: [u64], big: [u64], mut memo: [u64], frame: [u64],
-               mut st: [u64], v: u64, hp: u64, word: u64) -> u64 {
+               mut st: [u64], v: u64, hp: u64, word: u64, miss: u64) -> u64 {
     let other = frame[0]
     let key = frame[1]
     let h = frame[2]
@@ -1306,7 +1309,7 @@ priv fn record(code: [u64], glob: [u64], mut heap: [u64], big: [u64], mut memo: 
     memo_store(mut memo, mut st, h, key, v, word)
     let both = structural(memo, word >> 48)
     if e != 1 {
-        memo[MEMO_SITES + (word >> 48)] += 1
+        memo[MEMO_SITES + (word >> 48)] += miss
         memo_store(mut memo, mut st, e, key, v, word)
     }
     if other == 1 { return hp }
@@ -1816,12 +1819,14 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
             } else if kind == 5 {
                 let start = stack[sp - 2] >> 1
                 let site = h >> 8
+                let miss = if start >= memo[2 * MEMO_SITES + site] { FRESH } else { 1 }
                 if now - start >= MEMO_SHORT || ((v & 7) == 0 && (heap[v >> 3] & 15) < 6) {
-                    let end = record(code, glob, mut heap, big, mut memo, stack[sp - 6..sp], mut st, v, hp, memo_word(site, now - start))
+                    let end = record(code, glob, mut heap, big, mut memo, stack[sp - 6..sp], mut st, v, hp, memo_word(site, now - start), miss)
                     if end == 0 { return save(mut st, now, 2, 0, v, sp, hp, 0, 4) }
                     hp = end
                 }
-                if (memo[site] & 4294967295) < 4294967295 { memo[site] += 1 }
+                if (memo[site] & 4294967295) < 4294967295 - FRESH { memo[site] += miss }
+                memo[2 * MEMO_SITES + site] = now
                 sp -= 6
             } else if kind == 1 {
                 // Apply. Find the arity and any arguments held by the function.

@@ -320,6 +320,7 @@ struct Compiler {
         if (v.env < 0) return v;
         int self;
         if (is_lambda(v.e) || partial(b, v, self)) { if (!once) share(v); return v; }
+        if (auto f = waiting(b, v)) return *f;
         if (!once) if (auto data = constructor(b, v)) return *data;
         bindings.push_back({&b, true, once, v});
         bindings.back().fragile = fragile(v);
@@ -327,11 +328,14 @@ struct Compiler {
     }
     bool fragile(Val const & v) const {
         if (v.bind >= 0) return bindings[v.bind].fragile;
-        unsigned range = v.env < 0 ? 0 : get_loose_bvar_range(v.e);
-        for (int env = v.env; range > 0 && env >= 0; --range, env = envs[env].parent)
-            if (envs[env].fragile) return true;
+        unsigned range = v.env < 0 ? 0 : get_loose_bvar_range(v.e), i = 0;
+        for (int env = v.env; i < range && env >= 0; ++i, env = envs[env].parent)
+            if (envs[env].fragile && has_loose_bvar(v.e, i)) return true;
         return false;
     }
+    // The same after an argument that is a component of such a result was
+    // replaced by the variable for it.
+    bool unfinished(Block & b, Val & v);
     // Whether some step function uses a recursive result. Unclear cases count.
     bool uses_recursion(Recursor const & r, Val const * minors);
     // The binding of a local function that should not be expanded again.
@@ -422,6 +426,7 @@ struct Compiler {
     Operand atom(Block & b, Val const & v);
     bool cheap(Block & b, Val const & v, unsigned depth);
     bool partial(Block & b, Val const & v, int & self);
+    std::optional<Val> waiting(Block & b, Val const & v);
     // Equal calls in reach of each other share one object and its value.
     std::optional<int> known_call(Block const & b, Val const & v) const {
         auto it = calls.find({v.env, v.e});

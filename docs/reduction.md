@@ -34,7 +34,9 @@ subterm at a time.
   accumulator is a loop without closures.
 - Lean compiles structural recursion to a recursor that returns the value
   together with a table of all earlier values. If only the direct predecessors
-  are used, the compiler loops over the value alone.
+  are used, the compiler loops over the value alone. For this it expands the step
+  function, a definition that may still wait for the table, where the table is an
+  argument.
 - Types and proofs are erased. A term that needs one after all, such as a
   recursion on an accessibility proof, reaches an erased word and declines.
 - `Eq.rec` and the recursors of other propositions with rule K are no-ops if the
