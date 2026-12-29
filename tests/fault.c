@@ -29,3 +29,8 @@ uint64_t blooded_unwind(const uint64_t *code, size_t code_len, uint64_t *glob, s
                         uint64_t *st, size_t st_len) {
     return 0;
 }
+uint64_t blooded_linear(uint64_t *out, size_t out_len, uint64_t op, const uint64_t *x, size_t x_len, uint64_t xs,
+                        const uint64_t *y, size_t y_len, uint64_t ys) {
+    return 0;
+}
+uint64_t blooded_exponent(const uint64_t *x, size_t x_len) { return 0; }

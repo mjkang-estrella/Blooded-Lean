@@ -57,9 +57,14 @@ words. Naturals below 2⁶³ need no allocation. The heap holds suspensions,
 closures and constructors, and a copying collector in Blood reclaims it.
 Recursion depth is limited by an explicit stack instead of the native one.
 
-Blood computes with numbers of up to 48 digits of 64 bits itself. Longer
-operands go to GMP through the [bridge](../bridge/machine.inc), which writes
-results of 256 digits or more to an area that the collector never moves.
+Sums, differences, shifts and bitwise operations run in Blood at any length, in
+one pass and with vector instructions. A long result of a shift is not written
+out. The next operation reads the original digits at their new position, so
+`(x >>> k) ||| y` costs one pass instead of two. Multiplication, division and
+remainder by a power of two become shifts and masks. Remainders by a divisor
+below 2⁶⁰ fold the digits in Blood. Other long products, quotients and powers go
+to GMP through the [bridge](../bridge/machine.inc). Results of 256 digits of 64
+bits or more live in an area that the collector never moves.
 
 Lean caches the normal form of every closed term, and proofs depend on it.
 Without sharing, a naive Fibonacci function takes exponential time. The machine

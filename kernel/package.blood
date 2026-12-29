@@ -2,5 +2,5 @@ Package {
     name: "blooded"
     version: "0.1.0"
     toolchain: "0.0.26"
-    ffi: Ffi { symbols: ["blooded_run", "blooded_collect", "blooded_unwind"] }
+    ffi: Ffi { symbols: ["blooded_run", "blooded_collect", "blooded_unwind", "blooded_linear", "blooded_exponent"] }
 }

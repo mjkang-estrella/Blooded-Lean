@@ -68,6 +68,11 @@ def main():
                         "--out", path, "--lean", stock, "--prefix", ""], check=True, timeout=170, stdout=subprocess.DEVNULL)
         return check(path)
 
+    def fuzz_long(seed):
+        path = generated / f"Long{seed}.lean"
+        subprocess.run([sys.executable, root / "tests/fuzz_long.py", "--seed", str(seed), "--out", path], check=True)
+        return check(path)
+
     arithmetic = root / "benchmarks/Arithmetic.lean"
     invalid = root / ".build/InvalidCache.lean"
     invalid.write_text(arithmetic.read_text().replace("= true := by", "= false := by"))
@@ -75,6 +80,7 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         jobs = [pool.submit(check, source) for source in sources]
         jobs += [pool.submit(fuzz, seed) for seed in range(args.first_seed, args.first_seed + args.seeds)]
+        jobs += [pool.submit(fuzz_long, seed) for seed in range(args.first_seed, args.first_seed + args.seeds)]
         jobs += [pool.submit(check, source, "compact") for source in (arithmetic, invalid)]
         try:
             for job in jobs:

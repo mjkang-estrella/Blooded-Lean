@@ -19,6 +19,8 @@ namespace blooded
 //   4 PAP    function, args..      9 MOVED forwarding value, only during collection
 //   5 CON    fields.., aux = constructor index
 //  10 WIDE   offset, limb count: a Nat stored in `big`, where it never moves
+//  11 SHIFTED  Nat, shift, limb count: x * 2^k or x / 2^k that no operation has
+//     needed in memory yet. The shift is 2 * k or 2 * k + 1, x is not SHIFTED.
 //
 // Globals: kind, a, b, c.
 //   0 not compiled yet             4 constructor, a = index, b = arity, c = parameters
@@ -55,7 +57,8 @@ namespace blooded
 // 7 requested global or large result, 10 arithmetic opcode, 11 words needed,
 // 12 time of the last shared call, 13 evicted entries,
 // 14 drop unused entries: 1 of sites that rarely hit, 2 of all sites,
-// 15 budget of a comparison.
+// 15 budget of a comparison,
+// 16 to 19 last long dividend, a modulus, its remainder and the last divisor.
 // Result: 0 malformed, 1 finished, 2 step limit, 3 compile global st[7],
 // 4 collect garbage, 5 grow the stack, 6 large arithmetic, 7 stuck.
 
@@ -63,12 +66,14 @@ namespace blooded
 priv const PROOF: u64 = 2
 priv const ERASED: u64 = 10
 priv const NAT_LIMIT: u64 = 9223372036854775808
+priv const SHORT: u64 = 1152921504606846976
 priv const MEMO_SITES: u64 = 4096
 priv const MEMO_SHORT: u64 = 48
 priv const SHAPE: u64 = 3
 priv const FIELDS: u64 = 16
 priv const SAME_BUDGET: u64 = 4096
 priv const COST: u64 = 281474976710654
+priv const SCRATCH: u64 = 255
 
 priv fn operand(regs: [u64], x: u64) -> u64 {
     if (x & 7) == 4 { regs[x >> 3] } else { x }
@@ -85,9 +90,13 @@ priv fn limbs(code: [u64], heap: [u64], v: u64) -> u64 {
     if (v & 7) == 0 {
         if (heap[v >> 3] & 15) == 6 { return size_of(heap[v >> 3]) }
         if (heap[v >> 3] & 15) == 10 { return heap[(v >> 3) + 2] }
+        if (heap[v >> 3] & 15) == 11 { return heap[(v >> 3) + 3] }
     }
     0
 }
+
+@inline
+priv fn is_shifted(heap: [u64], v: u64) -> bool { (v & 7) == 0 && (heap[v >> 3] & 15) == 11 }
 
 @inline
 priv fn limb(code: [u64], heap: [u64], big: [u64], v: u64, i: u64) -> u64 {
@@ -100,8 +109,20 @@ priv fn limb(code: [u64], heap: [u64], big: [u64], v: u64, i: u64) -> u64 {
         if i >= heap[(v >> 3) + 2] { return 0 }
         return big[heap[(v >> 3) + 1] + i]
     }
+    if (heap[v >> 3] & 15) == 11 { return shifted_limb(code, heap, big, v >> 3, i) }
     if i >= size_of(heap[v >> 3]) { return 0 }
     heap[(v >> 3) + 1 + i]
+}
+
+priv fn shifted_limb(code: [u64], heap: [u64], big: [u64], p: u64, i: u64) -> u64 {
+    if i >= heap[p + 3] { return 0 }
+    let shift = heap[p + 2]
+    let at = shift_at(shift)
+    let bits = shift_bits(shift)
+    let k = if (shift & 1) == 1 { i + (shift >> 7) } else { i }
+    let low = if k >= at { limb(code, heap, big, heap[p + 1], k - at) >> bits } else { 0 }
+    let high = if k + 1 >= at { (limb(code, heap, big, heap[p + 1], k + 1 - at) << 1) << (63 - bits) } else { 0 }
+    low | high
 }
 
 // Order of two numbers with the same number of limbs, encoded as below.
@@ -112,15 +133,6 @@ priv fn order(a: [u64], b: [u64]) -> u64 {
         if a[i] != b[i] { return if a[i] < b[i] { 0 } else { 2 } }
     }
     1
-}
-
-// Compare limbs with the long number y of the same length.
-priv fn order_with(code: [u64], heap: [u64], big: [u64], a: [u64], y: u64) -> u64 {
-    let n = a.len()
-    let p = (y >> 3) + 1
-    if (y & 7) == 6 { return order(a, code[p..p + n]) }
-    if (heap[p - 1] & 15) == 10 { return order(a, big[heap[p]..heap[p] + n]) }
-    order(a, heap[p..p + n])
 }
 
 // -1, 0, 1 encoded as 0, 1, 2.
@@ -135,10 +147,336 @@ priv fn compare(code: [u64], heap: [u64], big: [u64], x: u64, y: u64) -> u64 {
         let b = limb(code, heap, big, y, 0)
         return if a < b { 0 } else if a == b { 1 } else { 2 }
     }
-    let p = (x >> 3) + 1
-    if (x & 7) == 6 { return order_with(code, heap, big, code[p..p + n], y) }
-    if (heap[p - 1] & 15) == 10 { return order_with(code, heap, big, big[heap[p]..heap[p] + n], y) }
-    order_with(code, heap, big, heap[p..p + n], y)
+    if is_shifted(heap, x) || is_shifted(heap, y) {
+        while n > 0 {
+            n -= 1
+            let a = limb(code, heap, big, x, n)
+            let b = limb(code, heap, big, y, n)
+            if a != b { return if a < b { 0 } else { 2 } }
+        }
+        return 1
+    }
+    order(words(code, heap, big, code[0..0], x), words(code, heap, big, code[0..0], y))
+}
+
+// The limbs of a normal Nat. `own` holds the immediate, if it is one. A shifted
+// number has no such slice, so asking for it traps.
+@inline
+priv fn words(code: [u64], heap: [u64], big: [u64], own: [u64], v: u64) -> [u64] {
+    if (v & 1) == 1 { return own[0..if v == 1 { 0 } else { 1 }] }
+    let p = (v >> 3) + 1
+    if (v & 7) == 6 { return code[p..p + code[p - 1]] }
+    if (heap[p - 1] & 15) == 10 { return big[heap[p]..heap[p] + heap[p + 1]] }
+    if (heap[p - 1] & 15) != 6 { return code[1..0] }
+    heap[p..p + size_of(heap[p - 1])]
+}
+
+// Linear arithmetic on long numbers, in one pass over memory. An operand is a
+// slice and a shift: 2 * k moves it k bits to the left, 2 * k + 1 to the right.
+// Opcodes are those of OP. SHL ignores y and copies x.
+priv const ADD: u64 = 0
+priv const SUB: u64 = 1
+priv const LAND: u64 = 9
+priv const LOR: u64 = 10
+priv const LXOR: u64 = 11
+priv const SHL: u64 = 12
+priv const SHR: u64 = 13
+
+// A shifted operand with limbs s has word i equal to
+//   s[i - at] >> bits | s[i - at + 1] << 64 - bits
+// where s is zero outside its range.
+@inline
+priv fn shift_at(shift: u64) -> u64 {
+    if (shift & 1) == 1 { 0 } else { (shift >> 7) + (if ((shift >> 1) & 63) == 0 { 0 } else { 1 }) }
+}
+
+@inline
+priv fn shift_bits(shift: u64) -> u64 {
+    let k = (shift >> 1) & 63
+    if (shift & 1) == 1 || k == 0 { k } else { 64 - k }
+}
+
+@inline
+priv fn clamp(x: u64, a: u64, b: u64) -> u64 { if x < a { a } else if x > b { b } else { x } }
+
+@inline
+priv fn combine(op: u64, a: u64, b: u64) -> u64 {
+    if op == LOR { a | b } else if op == LXOR { a ^ b } else if op == LAND { a & b } else { b }
+}
+
+// The word next to the one that `shift_words` reads.
+@inline
+priv fn pair(p: u64, q: u64, bits: u64) -> u64 { (p >> (bits & 63)) | ((q << 1) << ((63 - bits) & 63)) }
+
+// Combine `out`, which starts at word `from` of the result, with an operand.
+// SHL overwrites it.
+priv fn blend(op: u64, mut out: [u64], from: u64, s: [u64], at: u64, bits: u64) {
+    let n = s.len()
+    let end = from + out.len()
+    // Words lo until hi take two neighbours from s, the words next to them one.
+    let lo = clamp(at, from, end)
+    let hi = if n == 0 { lo } else { clamp(at + n - 1, lo, end) }
+    let first = n > 0 && at > from && at <= end
+    let last = n > 0 && at + n > from && at + n <= end
+    let a = if first { combine(op, out[at - 1 - from], pair(0, s[0], bits)) } else { 0 }
+    let b = if last { combine(op, out[at + n - 1 - from], s[n - 1] >> bits) } else { 0 }
+    if op == LAND || op == SHL {
+        for i in 0..(lo - from) { out[i] = 0 }
+        for i in (hi - from)..out.len() { out[i] = 0 }
+    }
+    if first { out[at - 1 - from] = a }
+    if last { out[at + n - 1 - from] = b }
+    if lo == hi { return }
+    let m = hi - lo
+    let p = s[lo - at..hi - at]
+    let q = s[lo - at + 1..hi - at + 1]
+    let base = lo - from
+    if op == SHL { shift_words(mut out[base..base + m], p, q, bits) } else {
+        for i in 0..m { out[base + i] = combine(op, out[base + i], pair(p[i], q[i], bits)) }
+    }
+}
+
+// The loops below have no checks inside, so they compile to vector instructions.
+priv fn shift_words(mut out: [u64], p0: [u64], q0: [u64], bits: u64) {
+    let n = out.len()
+    let p = p0[0..n]
+    let q = q0[0..n]
+    for i in 0..n { out[i] = pair(p[i], q[i], bits) }
+}
+
+// out = x op y, where each word depends on two neighbours of each operand.
+priv fn merge(op: u64, mut out: [u64], p0: [u64], q0: [u64], a: u64, r0: [u64], s0: [u64], b: u64) {
+    let n = out.len()
+    let p = p0[0..n]
+    let q = q0[0..n]
+    let r = r0[0..n]
+    let s = s0[0..n]
+    if a == 0 && b == 0 {
+        if op == LOR { for i in 0..n { out[i] = p[i] | r[i] } }
+        else if op == LXOR { for i in 0..n { out[i] = p[i] ^ r[i] } }
+        else { for i in 0..n { out[i] = p[i] & r[i] } }
+    } else if op == LOR { for i in 0..n { out[i] = pair(p[i], q[i], a) | pair(r[i], s[i], b) } }
+    else if op == LXOR { for i in 0..n { out[i] = pair(p[i], q[i], a) ^ pair(r[i], s[i], b) } }
+    else { for i in 0..n { out[i] = pair(p[i], q[i], a) & pair(r[i], s[i], b) } }
+}
+
+// out = x + y or x - y in the same way. Takes and returns the carry.
+priv fn accumulate(op: u64, mut out: [u64], p0: [u64], q0: [u64], a: u64, r0: [u64], s0: [u64], b: u64, before: u64) -> u64 {
+    let n = out.len()
+    let p = p0[0..n]
+    let q = q0[0..n]
+    let r = r0[0..n]
+    let s = s0[0..n]
+    let flag = before != 0
+    let i: u64 = 0
+    if a == 0 && b == 0 {
+        i = n - (n & 7)
+        flag = if op == ADD { add_eights(mut out[0..i], p[0..i], r[0..i], flag) } else { sub_eights(mut out[0..i], p[0..i], r[0..i], flag) }
+    } else {
+        let x: [u64; 64] = [0; 64]
+        let y: [u64; 64] = [0; 64]
+        while n - i >= 64 {
+            shift_words(mut x[0..64], p[i..i + 64], q[i..i + 64], a)
+            shift_words(mut y[0..64], r[i..i + 64], s[i..i + 64], b)
+            flag = if op == ADD { add_eights(mut out[i..i + 64], x[0..64], y[0..64], flag) } else { sub_eights(mut out[i..i + 64], x[0..64], y[0..64], flag) }
+            i += 64
+        }
+    }
+    let carry: u64 = if flag { 1 } else { 0 }
+    while i < n {
+        let (v, c) = add_word(op, pair(p[i], q[i], a), pair(r[i], s[i], b), carry)
+        out[i] = v
+        carry = c
+        i += 1
+    }
+    carry
+}
+
+// Eight words at a time keep the carry in the processor's flag. A separate
+// function leaves enough registers for that.
+@inline(never)
+priv fn add_eights(mut out: [u64], p0: [u64], r0: [u64], before: bool) -> bool {
+    let n = out.len()
+    let p = p0[0..n]
+    let r = r0[0..n]
+    let flag = before
+    let i: u64 = 0
+    while n - i >= 8 {
+        flag = eight(ADD, mut out[i..i + 8], p[i..i + 8], r[i..i + 8], flag)
+        i += 8
+    }
+    flag
+}
+
+@inline(never)
+priv fn sub_eights(mut out: [u64], p0: [u64], r0: [u64], before: bool) -> bool {
+    let n = out.len()
+    let p = p0[0..n]
+    let r = r0[0..n]
+    let flag = before
+    let i: u64 = 0
+    while n - i >= 8 {
+        flag = eight(SUB, mut out[i..i + 8], p[i..i + 8], r[i..i + 8], flag)
+        i += 8
+    }
+    flag
+}
+
+@inline
+priv fn add_word(op: u64, x: u64, y: u64, carry: u64) -> (u64, u64) {
+    if op == ADD { std.u64.add_carry(x, y, carry) } else { std.u64.sub_borrow(x, y, carry) }
+}
+
+@inline(always)
+priv fn eight(op: u64, mut o: [u64], x: [u64], y: [u64], before: bool) -> bool {
+    if op == ADD {
+        let (v0, c0) = std.u64.carrying_add(x[0], y[0], before)
+        let (v1, c1) = std.u64.carrying_add(x[1], y[1], c0)
+        let (v2, c2) = std.u64.carrying_add(x[2], y[2], c1)
+        let (v3, c3) = std.u64.carrying_add(x[3], y[3], c2)
+        let (v4, c4) = std.u64.carrying_add(x[4], y[4], c3)
+        let (v5, c5) = std.u64.carrying_add(x[5], y[5], c4)
+        let (v6, c6) = std.u64.carrying_add(x[6], y[6], c5)
+        let (v7, c7) = std.u64.carrying_add(x[7], y[7], c6)
+        o[0] = v0
+        o[1] = v1
+        o[2] = v2
+        o[3] = v3
+        o[4] = v4
+        o[5] = v5
+        o[6] = v6
+        o[7] = v7
+        return c7
+    }
+    let (v0, c0) = std.u64.borrowing_sub(x[0], y[0], before)
+    let (v1, c1) = std.u64.borrowing_sub(x[1], y[1], c0)
+    let (v2, c2) = std.u64.borrowing_sub(x[2], y[2], c1)
+    let (v3, c3) = std.u64.borrowing_sub(x[3], y[3], c2)
+    let (v4, c4) = std.u64.borrowing_sub(x[4], y[4], c3)
+    let (v5, c5) = std.u64.borrowing_sub(x[5], y[5], c4)
+    let (v6, c6) = std.u64.borrowing_sub(x[6], y[6], c5)
+    let (v7, c7) = std.u64.borrowing_sub(x[7], y[7], c6)
+    o[0] = v0
+    o[1] = v1
+    o[2] = v2
+    o[3] = v3
+    o[4] = v4
+    o[5] = v5
+    o[6] = v6
+    o[7] = v7
+    c7
+}
+
+// Words where the operands do not overlap, or only with their last words.
+priv fn outskirts(op: u64, mut out: [u64], from: u64, x: [u64], xa: u64, xb: u64, y: [u64], ya: u64, yb: u64, before: u64) -> u64 {
+    let end = from + out.len()
+    if from == end { return before }
+    if op != ADD && op != SUB {
+        // Copy the operand that covers more, then change few words.
+        let u = clamp(xa + x.len(), from, end) - clamp(xa, from, end)
+        let v = clamp(ya + y.len(), from, end) - clamp(ya, from, end)
+        if v > u {
+            blend(SHL, mut out, from, y, ya, yb)
+            blend(op, mut out, from, x, xa, xb)
+        } else {
+            blend(SHL, mut out, from, x, xa, xb)
+            blend(op, mut out, from, y, ya, yb)
+        }
+        return before
+    }
+    blend(SHL, mut out, from, x, xa, xb)
+    let carry = before
+    let i = if ya > from + 1 { ya - 1 } else { from }
+    while i < end && (carry != 0 || i < ya + y.len()) {
+        let low = if i >= ya && i - ya < y.len() { y[i - ya] } else { 0 }
+        let high = if i + 1 >= ya && i + 1 - ya < y.len() { y[i + 1 - ya] } else { 0 }
+        let (v, c) = add_word(op, out[i - from], pair(low, high, yb), carry)
+        out[i - from] = v
+        carry = c
+        i += 1
+    }
+    carry
+}
+
+// The common case without shifts.
+priv fn direct(op: u64, mut out: [u64], x: [u64], y: [u64]) -> u64 {
+    let n = out.len()
+    let m = std.num.min(n, std.num.min(x.len(), y.len()))
+    let carry: u64 = 0
+    if op == ADD || op == SUB {
+        carry = accumulate(op, mut out[0..m], x[0..m], x[0..m], 0, y[0..m], y[0..m], 0, 0)
+    } else { merge(op, mut out[0..m], x[0..m], x[0..m], 0, y[0..m], y[0..m], 0) }
+    if m == n { return carry }
+    if op == LAND {
+        for i in m..n { out[i] = 0 }
+        return 0
+    }
+    let i = m
+    // Only one operand is left. For a difference it is x.
+    let rest = if x.len() > m { x } else { y }
+    while carry != 0 && i < n {
+        let (v, c) = add_word(op, if i < rest.len() { rest[i] } else { 0 }, 0, carry)
+        out[i] = v
+        carry = c
+        i += 1
+    }
+    let k = clamp(rest.len(), i, n)
+    if i < k { shift_words(mut out[i..k], rest[i..k], rest[i..k], 0) }
+    for j in k..n { out[j] = 0 }
+    carry
+}
+
+// Fill `out` with the result, which must have room for it, and return one more
+// than its number of limbs. A negative difference is zero.
+priv fn linear(mut out: [u64], op: u64, x0: [u64], xs: u64, y0: [u64], ys: u64) -> u64 {
+    let n = out.len()
+    let x = x0[if (xs & 1) == 1 { std.num.min(xs >> 7, x0.len()) } else { 0 }..x0.len()]
+    let xa = shift_at(xs)
+    let xb = shift_bits(xs)
+    if op == SHL { blend(SHL, mut out, 0, x, xa, xb) } else if (xs | ys) == 0 {
+        // The top limb of y is not zero.
+        if op == SUB && y0.len() > x0.len() { return 1 }
+        if direct(op, mut out, x0, y0) != 0 { return if op == SUB { 1 } else { 0 } }
+    } else {
+        let y = y0[if (ys & 1) == 1 { std.num.min(ys >> 7, y0.len()) } else { 0 }..y0.len()]
+        let ya = shift_at(ys)
+        let yb = shift_bits(ys)
+        if op == SUB && y.len() > 0 {
+            // The top limb of y is not zero, so any part of it above the result decides.
+            let end = ya + y.len()
+            if end > n + 1 || (end == n + 1 && (y[y.len() - 1] >> yb) != 0) { return 1 }
+        }
+        let lo = std.num.min(std.num.max(xa, ya), n)
+        let hi = lo
+        if x.len() > 0 && y.len() > 0 { hi = clamp(std.num.min(xa + x.len(), ya + y.len()) - 1, lo, n) }
+        let carry = outskirts(op, mut out[0..lo], 0, x, xa, xb, y, ya, yb, 0)
+        if lo < hi {
+            let p = x[lo - xa..hi - xa]
+            let q = x[lo - xa + 1..hi - xa + 1]
+            let r = y[lo - ya..hi - ya]
+            let s = y[lo - ya + 1..hi - ya + 1]
+            if op == ADD || op == SUB { carry = accumulate(op, mut out[lo..hi], p, q, xb, r, s, yb, carry) }
+            else { merge(op, mut out[lo..hi], p, q, xb, r, s, yb) }
+        }
+        carry = outskirts(op, mut out[hi..n], hi, x, xa, xb, y, ya, yb, carry)
+        if carry != 0 { return if op == SUB { 1 } else { 0 } }
+    }
+    while n > 0 && out[n - 1] == 0 { n -= 1 }
+    n + 1
+}
+
+@export("blooded_linear")
+pub fn linear_words(mut out: [u64], op: u64, x: [u64], xs: u64, y: [u64], ys: u64) -> u64 {
+    linear(mut out, op, x, xs, y, ys)
+}
+
+// The exponent of a power of two, counted from 1, or 0.
+@export("blooded_exponent")
+pub fn exponent(x: [u64]) -> u64 {
+    let n = x.len()
+    if n == 0 || (x[n - 1] & (x[n - 1] - 1)) != 0 { return 0 }
+    for i in 0..(n - 1) { if x[i] != 0 { return 0 } }
+    (n - 1) * 64 + std.u64.trailing_zeros(x[n - 1]) + 1
 }
 
 // Finish a large result written at heap[at + 1 ..= at + n]. Returns the value
@@ -152,53 +490,29 @@ priv fn normalize(mut heap: [u64], at: u64, n: u64) -> u64 {
     at << 3
 }
 
-// Words that a linear time operation can write, 0 if the bridge must do it.
+// Words that an operation needs on the heap, 0 if the bridge must do it.
 priv fn large_size(code: [u64], heap: [u64], op: u64, x: u64, y: u64) -> u64 {
     let n = limbs(code, heap, x)
     let m = limbs(code, heap, y)
-    if n == 0 || m == 0 { return 0 }
-    // GMP is faster for long operands.
-    if n + m > 48 { return 0 }
-    if op == 0 || op == 10 || op == 11 { return std.num.max(n, m) + 2 }
-    if op == 1 { return n + 1 }
-    if op == 2 { return if n * m <= 64 { n + m + 1 } else { 0 } }
-    if op == 6 || op == 7 { return if m == 1 && y != 1 { n + 1 } else { 0 } }
-    if op == 9 { return std.num.min(n, m) + 1 }
-    if op == 12 {
-        if (y & 1) == 0 || (y >> 7) > 48 { return 0 }
-        return n + (y >> 7) + 2
-    }
-    if op == 13 { return if (y & 1) == 0 || (y >> 7) >= n { 2 } else { n - (y >> 7) + 1 } }
-    0
+    if n == 0 || m == 0 || is_shifted(heap, x) || is_shifted(heap, y) { return 0 }
+    let need: u64 = 0
+    if op == ADD || op == LOR || op == LXOR { need = std.num.max(n, m) + 1 }
+    else if op == SUB { need = n }
+    else if op == LAND { need = std.num.min(n, m) }
+    else if op == SHL {
+        if (y & 1) == 0 || (y >> 7) > SCRATCH { return 0 }
+        need = n + (y >> 7) + 1
+    } else if op == SHR { need = if (y & 1) == 0 || (y >> 7) >= n { 1 } else { n - (y >> 7) } }
+    else if op == 2 { return if n * m <= 64 { n + m + 1 } else { 0 } }
+    else if op == 6 || op == 7 { return if m == 1 && y != 1 && n <= 64 { n + 1 } else { 0 } }
+    if need == 0 || need > SCRATCH { 0 } else { need + 1 }
 }
 
 // Arithmetic with at least one operand or the result outside the immediate
 // range. The caller has reserved large_size words at `at`.
-priv fn large(code: [u64], mut heap: [u64], big: [u64], op: u64, x: u64, y: u64, at: u64) -> u64 {
+priv fn large(code: [u64], mut heap: [u64], big: [u64], mut scratch: [u64], op: u64, x: u64, y: u64, at: u64) -> u64 {
     let n = limbs(code, heap, x)
     let m = limbs(code, heap, y)
-    if op == 0 {
-        let k = std.num.max(n, m)
-        let carry: u64 = 0
-        for i in 0..k {
-            let (v, c) = std.u64.add_carry(limb(code, heap, big, x, i), limb(code, heap, big, y, i), carry)
-            heap[at + 1 + i] = v
-            carry = c
-        }
-        heap[at + 1 + k] = carry
-        return normalize(mut heap, at, k + 1)
-    }
-    if op == 1 {
-        if compare(code, heap, big, x, y) < 2 { return 1 }
-        let borrow: u64 = 0
-        for i in 0..n {
-            let a = limb(code, heap, big, x, i)
-            let b = limb(code, heap, big, y, i)
-            heap[at + 1 + i] = a.wrapping_sub(b).wrapping_sub(borrow)
-            borrow = if a < b || (a == b && borrow == 1) { 1 } else { 0 }
-        }
-        return normalize(mut heap, at, n)
-    }
     if op == 2 {
         for i in 0..(n + m) { heap[at + 1 + i] = 0 }
         for i in 0..n {
@@ -230,47 +544,70 @@ priv fn large(code: [u64], mut heap: [u64], big: [u64], op: u64, x: u64, y: u64,
         heap[at + 1] = rem
         return normalize(mut heap, at, 1)
     }
-    if op == 9 {
-        let k = std.num.min(n, m)
-        for i in 0..k { heap[at + 1 + i] = limb(code, heap, big, x, i) & limb(code, heap, big, y, i) }
-        return normalize(mut heap, at, k)
-    }
-    if op == 10 || op == 11 {
-        let k = std.num.max(n, m)
-        for i in 0..k {
-            let a = limb(code, heap, big, x, i)
-            let b = limb(code, heap, big, y, i)
-            heap[at + 1 + i] = if op == 10 { a | b } else { a ^ b }
-        }
-        return normalize(mut heap, at, k)
-    }
-    if op == 12 {
-        if x == 1 { return 1 }
-        let words = y >> 7
-        let bits = (y >> 1) & 63
-        for i in 0..words { heap[at + 1 + i] = 0 }
-        let low: u64 = 0
+    let need = large_size(code, heap, op, x, y)
+    if need == 0 { return 0 }
+    let own: [u64; 2] = [x >> 1, y >> 1]
+    let a = words(code, heap, big, own[0..1], x)
+    let b = words(code, heap, big, own[1..2], y)
+    // The distance of a shift to the right may be any number.
+    if op == SHR && ((y & 1) == 0 || (y >> 7) >= n) { return 1 }
+    let k: u64 = 1
+    if need <= 12 {
+        k = brief(mut scratch[0..need - 1], op, a, b, y)
+    } else if op == SHL || op == SHR {
+        k = linear(mut scratch[0..need - 1], SHL, a, if op == SHL { (y >> 1) << 1 } else { y }, a[0..0], 0)
+    } else { k = linear(mut scratch[0..need - 1], op, a, 0, b, 0) }
+    if k == 0 { return 0 }
+    k -= 1
+    if k == 0 { return 1 }
+    if k == 1 && scratch[0] < NAT_LIMIT { return (scratch[0] << 1) | 1 }
+    heap[at] = 6 | (k << 32)
+    shift_words(mut heap[at + 1..at + 1 + k], scratch[0..k], scratch[0..k], 0)
+    at << 3
+}
+
+// The same for few words, where preparing the loops of `linear` costs more
+// than the loops. `shift` is the tagged second operand of a shift.
+priv fn brief(mut out: [u64], op: u64, x: [u64], y: [u64], shift: u64) -> u64 {
+    let n = out.len()
+    if op == SHL || op == SHR {
+        let skip = shift >> 7
+        let k = (shift >> 1) & 63
+        let bits = if op == SHL { 64 - k } else { k }
         for i in 0..n {
-            let a = limb(code, heap, big, x, i)
-            heap[at + 1 + words + i] = (a << bits) | low
-            low = if bits == 0 { 0 } else { a >> (64 - bits) }
+            // Word j - 1 and j of x, counted from 1 to avoid negative numbers.
+            let j = if op == SHL { if i < skip { 0 } else { i - skip } } else { i + skip + 1 }
+            let low = if j > 0 && j <= x.len() { x[j - 1] } else { 0 }
+            let high = if j < x.len() && (op != SHL || i >= skip) { x[j] } else { 0 }
+            out[i] = if op == SHL && k == 0 { high } else { pair(low, high, bits) }
         }
-        heap[at + 1 + words + n] = low
-        return normalize(mut heap, at, words + n + 1)
-    }
-    if op == 13 {
-        if (y & 1) == 0 || (y >> 7) >= n { return 1 }
-        let words = y >> 7
-        let bits = (y >> 1) & 63
-        let k = n - words
-        for i in 0..k {
-            let a = limb(code, heap, big, x, words + i) >> bits
-            let b = if bits == 0 { 0 } else { limb(code, heap, big, x, words + i + 1) << (64 - bits) }
-            heap[at + 1 + i] = a | b
+    } else {
+        let carry: u64 = 0
+        for i in 0..n {
+            let a = if i < x.len() { x[i] } else { 0 }
+            let b = if i < y.len() { y[i] } else { 0 }
+            if op == ADD || op == SUB {
+                let (v, c) = add_word(op, a, b, carry)
+                out[i] = v
+                carry = c
+            } else { out[i] = combine(op, a, b) }
         }
-        return normalize(mut heap, at, k)
+        if op == SUB && (carry != 0 || y.len() > n) { return 1 }
     }
-    0
+    while n > 0 && out[n - 1] == 0 { n -= 1 }
+    n + 1
+}
+
+// The predecessor of a long number.
+priv fn decrement(code: [u64], mut heap: [u64], big: [u64], x: u64, at: u64) -> u64 {
+    let n = limbs(code, heap, x)
+    let borrow: u64 = 1
+    for i in 0..n {
+        let (v, c) = std.u64.sub_borrow(limb(code, heap, big, x, i), 0, borrow)
+        heap[at + 1 + i] = v
+        borrow = c
+    }
+    normalize(mut heap, at, n)
 }
 
 // Tagged a^b, or 0 when it leaves the immediate range. Lean refuses exponents
@@ -308,54 +645,74 @@ priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
     r
 }
 
-// Remainder of a long number by d < 2^61. Folds four words at a time into a
+// Remainder of a long number by d < 2^60. Folds eight words at a time into a
 // two word value that stays congruent, so only the end needs a division.
 priv fn fold_words(x: [u64], d: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let i = x.len()
+    while i > 0 && ((i & 7) != 0 || x.len() < 16) {
+        i -= 1
+        let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: lo, lo: x[i] }, d) catch { _ => return 0 }
+        lo = r
+    }
+    if i == 0 { return lo }
+    // Powers of 2^64.
     let b1 = (18446744073709551615 % d + 1) % d
     let b2 = mul_mod(b1, b1, d)
     let b3 = mul_mod(b2, b1, d)
     let b4 = mul_mod(b2, b2, d)
     let b5 = mul_mod(b4, b1, d)
-    let lo: u64 = 0
-    let hi: u64 = 0
-    let i = x.len()
-    while (i & 3) != 0 {
-        i -= 1
-        let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: lo, lo: x[i] }, d) catch { _ => return 0 }
-        lo = r
-    }
+    let b6 = mul_mod(b4, b2, d)
+    let b7 = mul_mod(b4, b3, d)
+    let b8 = mul_mod(b4, b4, d)
+    let b9 = mul_mod(b8, b1, d)
     while i > 0 {
-        i -= 4
-        let part = x[i..i + 4]
-        let p = std.u64.mul_wide(part[1], b1)
-        let q = std.u64.mul_wide(part[2], b2)
-        let r = std.u64.mul_wide(part[3], b3)
-        let s = std.u64.mul_wide(lo, b4)
-        let t = std.u64.mul_wide(hi, b5)
-        let (a, c) = std.u64.add_carry(part[0], p.lo, 0)
-        let (e, f) = std.u64.add_carry(q.lo, r.lo, 0)
-        let (g, h) = std.u64.add_carry(s.lo, t.lo, 0)
-        let (j, k) = std.u64.add_carry(a, e, 0)
-        let (l, m) = std.u64.add_carry(j, g, 0)
-        lo = l
-        // The sum is below 5 * 2^64 * d + 2^64, so nothing wraps.
-        hi = p.hi + q.hi + r.hi + s.hi + t.hi + c + f + h + k + m
+        i -= 8
+        let part = x[i..i + 8]
+        let p1 = std.u64.mul_wide(part[1], b1)
+        let p2 = std.u64.mul_wide(part[2], b2)
+        let p3 = std.u64.mul_wide(part[3], b3)
+        let p4 = std.u64.mul_wide(part[4], b4)
+        let p5 = std.u64.mul_wide(part[5], b5)
+        let p6 = std.u64.mul_wide(part[6], b6)
+        let p7 = std.u64.mul_wide(part[7], b7)
+        let s = std.u64.mul_wide(lo, b8)
+        let t = std.u64.mul_wide(hi, b9)
+        // The words of x do not depend on the previous round. Add them first.
+        // The sum is below 9 * 2^64 * d + 2^64, so the last carries are zero.
+        let (l1, c1) = std.u64.add_carry(p1.lo, part[0], 0)
+        let (h1, _) = std.u64.add_carry(p1.hi, 0, c1)
+        let (l2, c2) = std.u64.add_carry(l1, p2.lo, 0)
+        let (h2, _) = std.u64.add_carry(h1, p2.hi, c2)
+        let (l3, c3) = std.u64.add_carry(l2, p3.lo, 0)
+        let (h3, _) = std.u64.add_carry(h2, p3.hi, c3)
+        let (l4, c4) = std.u64.add_carry(l3, p4.lo, 0)
+        let (h4, _) = std.u64.add_carry(h3, p4.hi, c4)
+        let (l5, c5) = std.u64.add_carry(l4, p5.lo, 0)
+        let (h5, _) = std.u64.add_carry(h4, p5.hi, c5)
+        let (l6, c6) = std.u64.add_carry(l5, p6.lo, 0)
+        let (h6, _) = std.u64.add_carry(h5, p6.hi, c6)
+        let (l7, c7) = std.u64.add_carry(l6, p7.lo, 0)
+        let (h7, _) = std.u64.add_carry(h6, p7.hi, c7)
+        let (l8, c8) = std.u64.add_carry(s.lo, t.lo, 0)
+        let (h8, _) = std.u64.add_carry(s.hi, t.hi, c8)
+        let (l9, c9) = std.u64.add_carry(l7, l8, 0)
+        let (h9, _) = std.u64.add_carry(h7, h8, c9)
+        lo = l9
+        hi = h9
     }
     let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: hi % d, lo: lo }, d) catch { _ => return 0 }
     r
 }
 
 priv fn remainder(code: [u64], heap: [u64], big: [u64], x: u64, d: u64) -> u64 {
-    let n = limbs(code, heap, x)
-    let p = (x >> 3) + 1
-    if (x & 7) == 6 { return fold_words(code[p..p + n], d) }
-    if (heap[p - 1] & 15) == 10 { return fold_words(big[heap[p]..heap[p] + n], d) }
-    fold_words(heap[p..p + n], d)
+    fold_words(words(code, heap, big, code[0..0], x), d)
 }
 
 // x mod y or gcd x y with one long and one short operand, tagged. 0 if the
 // general path has to do it.
-priv fn short(code: [u64], heap: [u64], big: [u64], op: u64, x: u64, y: u64) -> u64 {
+priv fn short(code: [u64], heap: [u64], big: [u64], mut st: [u64], op: u64, x: u64, y: u64) -> u64 {
     if op != 7 && op != 8 { return 0 }
     let long = x
     let d = y >> 1
@@ -364,8 +721,26 @@ priv fn short(code: [u64], heap: [u64], big: [u64], op: u64, x: u64, y: u64) -> 
         long = y
         d = x >> 1
     }
-    if d == 0 || d >= 2305843009213693952 || (long & 1) == 1 { return 0 }
-    let r = remainder(code, heap, big, long, d)
+    if d == 0 || d >= SHORT || (long & 1) == 1 { return 0 }
+    let r: u64 = 0
+    if limbs(code, heap, long) < 16 { r = remainder(code, heap, big, long, d) } else {
+        // Trial division asks for many small divisors of one number, usually at
+        // equal distances. One pass finds the remainder for a product of them.
+        if st[16] != long || st[17] % d != 0 {
+            let step: u64 = if st[16] == long && d > st[19] { d - st[19] } else { 1 }
+            let product = d
+            let next = d + step
+            while next < SHORT && product < SHORT / next {
+                product *= next
+                next += step
+            }
+            st[18] = remainder(code, heap, big, long, product)
+            st[17] = product
+            st[16] = long
+        }
+        st[19] = d
+        r = st[18] % d
+    }
     ((if op == 7 { r } else { gcd(r, d) }) << 1) | 1
 }
 
@@ -444,7 +819,7 @@ priv fn is_value(glob: [u64], heap: [u64], v: u64) -> bool {
     let tag = v & 7
     if tag == 0 {
         let k = heap[v >> 3] & 15
-        return (k >= 3 && k <= 6) || k == 10
+        return (k >= 3 && k <= 6) || k == 10 || k == 11
     }
     if tag == 2 {
         let k = glob[(v >> 3) * 4]
@@ -689,7 +1064,7 @@ priv fn key_hash(code: [u64], glob: [u64], heap: [u64], big: [u64], key: u64) ->
 @export("blooded_run")
 pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u64],
                    mut regs: [u64], mut st: [u64], mut memo: [u64], big: [u64], fuel: u64) -> u64 {
-    if regs.len() < 512 || st.len() < 16 { return 0 }
+    if regs.len() < 512 || st.len() < 20 { return 0 }
     let mode = st[0]
     let pc = st[1]
     let v = st[2]
@@ -798,11 +1173,15 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                     let r = quick(o, x, y)
                     if r == 0 {
                         if limbs(code, heap, x) == 0 || limbs(code, heap, y) == 0 { return 0 }
+                        if is_shifted(heap, x) || is_shifted(heap, y) {
+                            st[10] = o
+                            return save(mut st, now, 3, pc, 0, sp, hp, top, 6)
+                        }
                         if (o == 6 || o == 7) && y == 1 {
                             r = if o == 6 { 1 } else { x }
                         } else if (o == 6 || o == 7) && compare(code, heap, big, x, y) == 0 {
                             r = if o == 6 { 1 } else { x }
-                        } else { r = short(code, heap, big, o, x, y) }
+                        } else { r = short(code, heap, big, mut st, o, x, y) }
                         if r != 0 { now += (limbs(code, heap, x) + limbs(code, heap, y)) >> 4 } else {
                             let need = large_size(code, heap, o, x, y)
                             if need == 0 {
@@ -814,7 +1193,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                                 return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
                             }
                             now += need >> 2
-                            r = large(code, mut heap, big, o, x, y, hp)
+                            r = large(code, mut heap, big, mut regs[256..512], o, x, y, hp)
                             if r == 0 { return 0 }
                             if (r & 1) == 0 { hp += size_of(heap[r >> 3]) + 1 }
                         }
@@ -868,7 +1247,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                             st[11] = n + 1
                             return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
                         }
-                        let r = large(code, mut heap, big, 1, x, 3, hp)
+                        let r = decrement(code, mut heap, big, x, hp)
                         if (r & 1) == 0 { hp += size_of(heap[r >> 3]) + 1 }
                         regs[dst] = r
                         top = dst + 1
@@ -1121,7 +1500,7 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                 let p = v >> 3
                 let h = heap[p]
                 let kind = h & 15
-                if (kind >= 3 && kind <= 6) || kind == 10 {
+                if (kind >= 3 && kind <= 6) || kind == 10 || kind == 11 {
                     mode = 2
                 } else if kind == 7 {
                     v = heap[p + 1]
@@ -1376,7 +1755,8 @@ priv fn forward(mut from: [u64], mut into: [u64], mut st: [u64], x: u64) -> u64 
     let n = if kind == 8 { 1 } else { size_of(h) }
     let at = st[4]
     into[at] = if kind == 8 { 8 | (n << 32) } else { (h & 4294967295) | (n << 32) }
-    for i in 1..=n { into[at + i] = from[p + i] }
+    if n > 16 { shift_words(mut into[at + 1..at + n + 1], from[p + 1..p + n + 1], from[p + 1..p + n + 1], 0) }
+    else { for i in 1..=n { into[at + i] = from[p + i] } }
     st[4] = at + n + 1
     from[p] = 9 | (n << 32)
     from[p + 1] = at << 3
@@ -1390,6 +1770,7 @@ pub fn collect(code: [u64], mut glob: [u64], mut from: [u64], mut into: [u64],
                mut stack: [u64], mut regs: [u64], mut st: [u64], mut memo: [u64], big: [u64]) -> u64 {
     if into.len() < st[4] { return 0 }
     st[4] = 1
+    st[16] = 0
     let scan: u64 = 1
     st[2] = forward(mut from, mut into, mut st, st[2])
     for i in 0..st[5] { regs[i] = forward(mut from, mut into, mut st, regs[i]) }
@@ -1429,6 +1810,8 @@ pub fn collect(code: [u64], mut glob: [u64], mut from: [u64], mut into: [u64],
             for i in 1..=n { into[scan + i] = forward(mut from, mut into, mut st, into[scan + i]) }
         } else if kind == 1 || kind == 3 {
             for i in 2..=n { into[scan + i] = forward(mut from, mut into, mut st, into[scan + i]) }
+        } else if kind == 11 {
+            into[scan + 1] = forward(mut from, mut into, mut st, into[scan + 1])
         } else if kind != 6 && kind != 8 && kind != 10 { return 0 }
         scan += n + 1
     }
@@ -1459,44 +1842,153 @@ test "arithmetic beyond one word" {
     let code: [u64; 8] = [2, 0, 1, 1, 9223372036854775808, 0, 0, 0]
     let heap: [u64; 32] = [0; 32]
     let big: [u64; 1] = [0]
+    let scratch: [u64; 256] = [0; 256]
     let two64: u64 = 6
     let two63: u64 = (3 << 3) | 6
     // 2^64 - 1 is a one word heap object, 2^64 - 2^63 is the other literal
-    let v = large(code[0..8], mut heap[0..32], big[0..1], 1, two64, 3, 1)
+    let v = large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 1, two64, 3, 1)
     assert v == 8 && heap[1] == (6 | (1u64 << 32)) && heap[2] == 18446744073709551615
-    let w = large(code[0..8], mut heap[0..32], big[0..1], 1, two64, two63, 4)
+    let w = large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 1, two64, two63, 4)
     assert compare(code[0..8], heap[0..32], big[0..1], w, two63) == 1
-    assert large(code[0..8], mut heap[0..32], big[0..1], 1, two63, two64, 8) == 1
-    let s = large(code[0..8], mut heap[0..32], big[0..1], 0, v, 3, 8)
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 1, two63, two64, 8) == 1
+    let s = large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 0, v, 3, 8)
     assert compare(code[0..8], heap[0..32], big[0..1], s, two64) == 1
     // 2^64 mod (2^64 - 1) = 1, 2^64 / 2^63 = 2, (2^63) mod (2^64 - 1) keeps the high bit
-    assert large(code[0..8], mut heap[0..32], big[0..1], 7, two64, v, 12) == 3
-    assert large(code[0..8], mut heap[0..32], big[0..1], 6, two64, two63, 12) == 5
-    let r = large(code[0..8], mut heap[0..32], big[0..1], 7, two63, v, 12)
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 7, two64, v, 12) == 3
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 6, two64, two63, 12) == 5
+    let r = large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 7, two63, v, 12)
     assert compare(code[0..8], heap[0..32], big[0..1], r, two63) == 1
     // shifts across the word boundary
-    let up = large(code[0..8], mut heap[0..32], big[0..1], 12, 3, (64 << 1) | 1, 16)
+    let up = large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 12, 3, (64 << 1) | 1, 16)
     assert compare(code[0..8], heap[0..32], big[0..1], up, two64) == 1
-    assert large(code[0..8], mut heap[0..32], big[0..1], 13, two64, (63 << 1) | 1, 20) == 5
-    assert large(code[0..8], mut heap[0..32], big[0..1], 13, two64, (65 << 1) | 1, 20) == 1
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 13, two64, (63 << 1) | 1, 20) == 5
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 13, two64, (65 << 1) | 1, 20) == 1
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 13, two64, two63, 20) == 1
+    assert large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 13, two64, two64, 20) == 1
     // (2^64 - 1)^2 = 2^128 - 2^65 + 1
-    let m = large(code[0..8], mut heap[0..32], big[0..1], 2, v, v, 20)
+    let m = large(code[0..8], mut heap[0..32], big[0..1], mut scratch[0..256], 2, v, v, 20)
     assert heap[(m >> 3) + 1] == 1 && heap[(m >> 3) + 2] == 18446744073709551614
 }
 
 priv fn n(x: u64) -> u64 { (x << 1) | 1 }
 
-test "long remainders" {
-    let x: [u64; 11] = [0; 11]
+// One bit at a time, straight from the definition.
+priv fn bit_of(x: [u64], shift: u64, i: u64) -> u64 {
+    let k = shift >> 1
+    let j = i
+    if (shift & 1) == 1 { j += k } else if i < k { return 0 } else { j -= k }
+    if (j >> 6) >= x.len() { 0 } else { (x[j >> 6] >> (j & 63)) & 1 }
+}
+
+test "linear operations on shifted operands" {
+    let x: [u64; 1100] = [0; 1100]
+    let out: [u64; 1200] = [0; 1200]
     let seed: u64 = 88172645463325252
-    for i in 0..11 {
+    for i in 0..1100 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        // Long runs of ones and zeros exercise the carries.
+        x[i] = if seed % 5 == 0 { 0 } else if seed % 5 < 3 { 18446744073709551615 } else { seed }
+    }
+    let ops: [u64; 6] = [ADD, SUB, LAND, LOR, LXOR, SHL]
+    let sizes: [u64; 6] = [0, 1, 2, 7, 300, 330]
+    let shifts: [u64; 10] = [0, 1, 2, 3, 128, 129, 2 * 77, 2 * 77 + 1, 2 * 32768, 2 * 32769 + 1]
+    for a in 0..36 {
+        let n = sizes[a / 6]
+        let m = sizes[a % 6]
+        for b in 0..106 {
+            // Every operation without shifts, then a selection with them.
+            let xs = if b < 6 { 0 } else { shifts[(b - 6) / 10] }
+            let ys = if b < 6 { 0 } else { shifts[(b - 6) % 10] }
+            // Operands are normalized, which matters for the sign of a difference.
+            let p = x[0..n]
+            let q = x[550..550 + m]
+            while p.len() > 0 && p[p.len() - 1] == 0 { p = x[0..p.len() - 1] }
+            while q.len() > 0 && q[q.len() - 1] == 0 { q = x[550..550 + q.len() - 1] }
+            let op = ops[(a + b) % 6]
+            let xn = if (xs & 1) == 1 { p.len() } else { p.len() + (xs >> 7) + 1 }
+            let yn = if (ys & 1) == 1 { q.len() } else { q.len() + (ys >> 7) + 1 }
+            let len = if op == SUB || op == SHL { xn } else if op == LAND { std.num.min(xn, yn) } else { std.num.max(xn, yn) + 1 }
+            for i in 0..1200 { out[i] = 81985529216486895 }
+            let r = linear(mut out[0..len], op, p, xs, q, ys)
+            assert r > 0 && r <= len + 1 && (r == 1 || out[r - 2] != 0) && out[len] == 81985529216486895
+            let carry: u64 = 0
+            let ok = true
+            for i in 0..(len * 64) {
+                let u = bit_of(p, xs, i)
+                let v = bit_of(q, ys, i)
+                let w = if op == LAND { u & v } else if op == LOR { u | v } else if op == SHL { u } else { u ^ v ^ carry }
+                if op == ADD { carry = (u & v) | (carry & (u | v)) }
+                if op == SUB { carry = if u < v + carry { 1 } else { 0 } }
+                let got = if (i >> 6) + 1 >= r { 0 } else { (out[i >> 6] >> (i & 63)) & 1 }
+                if w != got { ok = false }
+            }
+            // A negative difference has a borrow left or reaches beyond x.
+            if op == SUB {
+                let negative = carry == 1
+                for i in (len * 64)..((len + yn) * 64) { if bit_of(q, ys, i) == 1 { negative = true } }
+                if negative { ok = r == 1 }
+            }
+            assert ok
+            // The short form must agree on unshifted operands and on plain shifts.
+            if len <= 12 && len > 0 {
+                let few: [u64; 12] = [0; 12]
+                if op == SHL {
+                    let right = (xs & 1) == 1
+                    if !right || (xs >> 7) < p.len() {
+                        let need = if right { p.len() - (xs >> 7) } else { len }
+                        assert brief(mut few[0..need], if right { SHR } else { SHL }, p, q, xs | 1) == r
+                    }
+                } else if xs == 0 && ys == 0 { assert brief(mut few[0..len], op, p, q, 1) == r }
+                if few[0] != 0 { for i in 0..(r - 1) { assert few[i] == out[i] } }
+            }
+        }
+    }
+}
+
+test "powers of two" {
+    let x: [u64; 4] = [0, 0, 1024, 3]
+    assert exponent(x[0..3]) == 139 && exponent(x[0..4]) == 0 && exponent(x[0..0]) == 0 && exponent(x[2..3]) == 11
+    x[0] = 1
+    assert exponent(x[0..3]) == 0 && exponent(x[0..1]) == 1
+}
+
+test "shifted numbers read like their values" {
+    // 13 = SHIFTED literal, once to the left and once to the right.
+    let code: [u64; 8] = [0, 3, 9223372036854775809, 5, 3, 0, 0, 0]
+    let heap: [u64; 16] = [0; 16]
+    let big: [u64; 1] = [0]
+    let out: [u64; 8] = [0; 8]
+    let shifts: [u64; 6] = [2 * 64, 2 * 3, 2 * 131, 2 * 64 + 1, 2 * 3 + 1, 2 * 66 + 1]
+    for k in 0..6 {
+        let r = linear(mut out[0..if (shifts[k] & 1) == 1 { 3 } else { 6 }], SHL, code[2..5], shifts[k], code[0..0], 0)
+        heap[1] = 11 | (3u64 << 32)
+        heap[2] = 14
+        heap[3] = shifts[k]
+        heap[4] = r - 1
+        assert limbs(code[0..8], heap[0..16], 8) == r - 1
+        for i in 0..8 { assert limb(code[0..8], heap[0..16], big[0..1], 8, i) == if i + 1 < r { out[i] } else { 0 } }
+        heap[6] = 6 | ((r - 1) << 32)
+        for i in 0..(r - 1) { heap[7 + i] = out[i] }
+        assert compare(code[0..8], heap[0..16], big[0..1], 8, 48) == 1
+        heap[7] += 1
+        assert compare(code[0..8], heap[0..16], big[0..1], 8, 48) == 0
+        assert compare(code[0..8], heap[0..16], big[0..1], 48, 8) == 2
+    }
+}
+
+test "long remainders" {
+    let x: [u64; 35] = [0; 35]
+    let seed: u64 = 88172645463325252
+    for i in 0..35 {
         seed = seed ^ (seed << 13)
         seed = seed ^ (seed >> 7)
         seed = seed ^ (seed << 17)
         x[i] = seed
     }
-    let divisors: [u64; 6] = [1, 2, 3, 4294967297, 1099511627791, 2305843009213693951]
-    for k in 0..=11 {
+    let divisors: [u64; 6] = [1, 2, 3, 4294967297, 1099511627791, 1152921504606846975]
+    for k in 0..=35 {
         for j in 0..6 {
             let d = divisors[j]
             let r: u64 = 0
@@ -1509,9 +2001,32 @@ test "long remainders" {
             assert fold_words(x[0..k], d) == r
         }
     }
-    let top: [u64; 8] = [18446744073709551615; 8]
-    // 2^512 - 1 modulo 2^61 - 1, where 2^61 = 1
-    assert fold_words(top[0..8], 2305843009213693951) == 16777215
+    let top: [u64; 32] = [18446744073709551615; 32]
+    // 2^2048 - 1 modulo 2^60 - 1, where 2^60 = 1
+    assert fold_words(top[0..32], 1152921504606846975) == 255
+}
+
+test "divisors in sequence" {
+    // One literal of 20 words at offset 1, one of 17 words at offset 30.
+    let code: [u64; 64] = [0; 64]
+    for i in 0..64 { code[i] = 11400714819323198485u64.wrapping_mul(i + 3) }
+    code[1] = 20
+    code[30] = 17
+    let heap: [u64; 1] = [0]
+    let st: [u64; 20] = [0; 20]
+    let starts: [u64; 7] = [1, 2, 97, 65535, 1000003, 4294967291, 1152921504606846700]
+    let steps: [u64; 4] = [1, 2, 0, 6]
+    for s in 0..7 {
+        for t in 0..4 {
+            for i in 0..40 {
+                let d = starts[s] + i * steps[t]
+                // Interleave another number now and then.
+                let long: u64 = if i % 11 == 7 { (30 << 3) | 6 } else { (1 << 3) | 6 }
+                let r = fold_words(if i % 11 == 7 { code[31..48] } else { code[2..22] }, d)
+                assert short(code[0..64], heap[0..1], heap[0..0], mut st[0..20], 7, long, (d << 1) | 1) == (r << 1) | 1
+            }
+        }
+    }
 }
 
 test "immediate operations agree with natural number semantics" {
@@ -1541,14 +2056,14 @@ test "constants are evaluated once and calls return to the update frame" {
     let heap: [u64; 64] = [0; 64]
     let stack: [u64; 64] = [0; 64]
     let regs: [u64; 512] = [1; 512]
-    let st: [u64; 16] = [0; 16]
+    let st: [u64; 20] = [0; 20]
     let memo: [u64; 1] = [0]
     st[0] = 1
     st[2] = 18
     st[4] = 1
     // LAZY needs both operands to be immediate: 20 + (constant 3 = 1) = 21
     assert run_machine(code[0..64], mut glob[0..24], mut heap[0..64], mut stack[0..64],
-                       mut regs[0..512], mut st[0..16], mut memo[0..0], code[0..0], 1000) == 1
+                       mut regs[0..512], mut st[0..20], mut memo[0..0], code[0..0], 1000) == 1
     assert st[2] == (42 << 1) | 1 && glob[8] == 3 && glob[9] == st[2]
 }
 
@@ -1570,19 +2085,19 @@ test "collection keeps shared structure, drops indirections and rejects bad fram
     let glob: [u64; 4] = [3, 8, 0, 0]
     let stack: [u64; 4] = [48, 2, 33, 0]
     let regs: [u64; 4] = [1; 4]
-    let st: [u64; 16] = [0; 16]
+    let st: [u64; 20] = [0; 20]
     let memo: [u64; 1] = [0]
     st[2] = 1
     st[3] = 3
     st[4] = 9
-    let live = collect(code[0..8], mut glob[0..4], mut from[0..16], mut into[0..16], mut stack[0..4], mut regs[0..4], mut st[0..16], mut memo[0..0], code[0..0])
+    let live = collect(code[0..8], mut glob[0..4], mut from[0..16], mut into[0..16], mut stack[0..4], mut regs[0..4], mut st[0..20], mut memo[0..0], code[0..0])
     assert live == 7 && stack[1] == 2
     let p = stack[0] >> 3
     assert into[p + 1] == into[p + 2] && into[p + 1] == glob[1]
     assert into[(glob[1] >> 3) + 1] == 5 && into[(glob[1] >> 3) + 2] == 11
     st[3] = 1
     stack[0] = 6
-    assert collect(code[0..8], mut glob[0..4], mut into[0..16], mut from[0..16], mut stack[0..4], mut regs[0..4], mut st[0..16], mut memo[0..0], code[0..0]) == 0
+    assert collect(code[0..8], mut glob[0..4], mut into[0..16], mut from[0..16], mut stack[0..4], mut regs[0..4], mut st[0..20], mut memo[0..0], code[0..0]) == 0
 }
 
 test "abandoned runs leave suspensions as they were" {
@@ -1592,14 +2107,14 @@ test "abandoned runs leave suspensions as they were" {
     let heap: [u64; 8] = [0, 8 | (1 << 4) | (2u64 << 32), 20, 7, 0, 0, 0, 0]
     let glob: [u64; 8] = [6, 0, 0, 0, 5, 30, 0, 30]
     let stack: [u64; 9] = [8, 2, 41, 4 | (1 << 4), 3, 5, 1 | (2 << 4), 3 | (1 << 4), 0]
-    let st: [u64; 16] = [0; 16]
+    let st: [u64; 20] = [0; 20]
     st[3] = 8
-    assert unwind(code[0..8], mut glob[0..8], mut heap[0..8], stack[0..9], mut st[0..16]) == 1
+    assert unwind(code[0..8], mut glob[0..8], mut heap[0..8], stack[0..9], mut st[0..20]) == 1
     assert st[3] == 0 && glob[4] == 2 && glob[5] == 30 && heap[1] == 1 | (2u64 << 32) && heap[2] == 20
     // A collection drops the contents of busy objects.
     heap[1] = 8 | (1u64 << 32)
     st[3] = 2
-    assert unwind(code[0..8], mut glob[0..8], mut heap[0..8], stack[0..9], mut st[0..16]) == 0
+    assert unwind(code[0..8], mut glob[0..8], mut heap[0..8], stack[0..9], mut st[0..20]) == 0
 }
 
 test "types and functions never agree, equal numbers and constructors do" {
@@ -1609,17 +2124,17 @@ test "types and functions never agree, equal numbers and constructors do" {
     let heap: [u64; 24] = [0, 5 | (2u64 << 32), 5, 3, 5 | (2u64 << 32), 5, 3, 5 | (2u64 << 32), 5, ERASED,
                            3 | (2u64 << 32), 0, 3, 5 | (2u64 << 32), 5, 80, 5 | (2u64 << 32), 5, 152, 1 | (1u64 << 32), 0, 0, 0, 0]
     let glob: [u64; 16] = [6, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 1, 0, 1, 0]
-    let st: [u64; 16] = [0; 16]
+    let st: [u64; 20] = [0; 20]
     let pairs: [u64; 21] = [8, 32, 1, 8, 8, 1, 56, 56, 0, 104, 104, 0, 128, 8, 152, 18, 18, 1, 26, 26, 0]
     for i in 0..7 {
         st[15] = 100
-        assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], pairs[3 * i], pairs[3 * i + 1], 8) == pairs[3 * i + 2]
+        assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..20], pairs[3 * i], pairs[3 * i + 1], 8) == pairs[3 * i + 2]
     }
     st[15] = 100
-    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], PROOF, PROOF, 8) == 1
-    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], ERASED, ERASED, 8) == 0
-    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], 6, 6, 8) == 1
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..20], PROOF, PROOF, 8) == 1
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..20], ERASED, ERASED, 8) == 0
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..20], 6, 6, 8) == 1
     // Without budget nothing agrees.
     st[15] = 1
-    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..16], 8, 32, 8) == 0
+    assert same(code[0..4], glob[0..16], heap[0..24], code[0..0], mut st[0..20], 8, 32, 8) == 0
 }

@@ -79,6 +79,8 @@ to repeated work under resource limits.
   bug would accept.
 - [tests/fuzz.py](../tests/fuzz.py) generates well-typed programs from a seed.
   Its own interpreter and official Lean must agree on every value first.
+  [tests/fuzz_long.py](../tests/fuzz_long.py) does the same for arithmetic on
+  numbers of up to 80,000 bits.
 - [scripts/fault-test.sh](../scripts/fault-test.sh) links a substitute that
   calls every proposition true. Shadow mode must report it and reject the proof.
   With an injected trap, blood mode must fall back and reject.

@@ -22,6 +22,7 @@ struct Arena {
     struct Block { size_t header, offset, size; }; // heap index of the WIDE object
     Word * data = nullptr;
     size_t top = 0, budget = least_budget, live = 0;
+    size_t touched = 0; // end of the memory in use by the process
     std::vector<Block> blocks;
     std::vector<std::pair<size_t, size_t>> gaps; // offset and size, last one first
     ~Arena() { if (data) munmap(data, reserved * sizeof(Word)); }
@@ -32,6 +33,7 @@ struct Arena {
             void * p = mmap(nullptr, reserved * sizeof(Word), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             if (p == MAP_FAILED) return none;
             data = static_cast<Word *>(p);
+            madvise(p, reserved * sizeof(Word), MADV_HUGEPAGE);
         }
         while (!gaps.empty() && gaps.back().second < n) gaps.pop_back();
         if (!gaps.empty()) return gaps.back().first;
@@ -44,7 +46,7 @@ struct Arena {
         else { gaps.back().first += n; gaps.back().second -= n; }
     }
     // Keep the blocks whose header was moved out of the old heap.
-    void sweep(Word const * old, size_t copied) {
+    void sweep(Word const * old, size_t work) {
         size_t kept = 0;
         for (Block & b : blocks) if ((old[b.header] & 15) == 9) blocks[kept++] = {old[b.header + 1] >> 3, b.offset, b.size};
         blocks.resize(kept);
@@ -57,40 +59,100 @@ struct Arena {
             live += b.size;
         }
         std::reverse(gaps.begin(), gaps.end());
-        size_t old_top = top;
+        touched = std::max(touched, top);
         top = at;
-        size_t page = (at + 511) / 512 * 512;
-        if (old_top > page + (1 << 22)) madvise(data + page, (old_top - page) * sizeof(Word), MADV_DONTNEED);
-        // The next collection should pay for its own work.
-        budget = std::max({least_budget, live, copied});
+        // Allocation should outweigh the work of the collections it causes.
+        budget = std::max({least_budget, live, work}) + std::min<size_t>(7 * work, 1 << 23);
+        // Return memory only if the next round will not need it.
+        size_t page = (at + budget + 511) / 512 * 512;
+        if (touched > page + (1 << 22)) {
+            madvise(data + page, (touched - page) * sizeof(Word), MADV_DONTNEED);
+            touched = page;
+        }
     }
     void clear() {
         blocks.clear(); gaps.clear();
-        if (top > least_budget) madvise(data, top * sizeof(Word), MADV_DONTNEED);
-        top = live = 0;
+        touched = std::max(touched, top);
+        if (touched > least_budget) madvise(data, touched * sizeof(Word), MADV_DONTNEED);
+        top = live = touched = 0;
         budget = least_budget;
     }
 };
 
+// A buffer that grows without copying. New memory is zero, and the system
+// provides it on first use.
+class Space {
+    Word * at = nullptr;
+    size_t words = 0, mapped = 0;
+public:
+    Space() {}
+    Space(Space const &) = delete;
+    ~Space() { release(); }
+    Word * data() { return at; }
+    Word const * data() const { return at; }
+    size_t size() const { return words; }
+    bool empty() const { return !words; }
+    Word & operator[](size_t i) { return at[i]; }
+    Word const & operator[](size_t i) const { return at[i]; }
+    void release() {
+        if (at) munmap(at, mapped * sizeof(Word));
+        at = nullptr;
+        words = mapped = 0;
+    }
+    void resize(size_t n) {
+        if (n > mapped) {
+            size_t bytes = (n * sizeof(Word) + 4095) / 4096 * 4096;
+            void * p = at ? mremap(at, mapped * sizeof(Word), bytes, MREMAP_MAYMOVE)
+                          : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();
+            at = static_cast<Word *>(p);
+            mapped = bytes / sizeof(Word);
+            if (bytes >= 1 << 22) madvise(at, bytes, MADV_HUGEPAGE);
+        }
+        words = n;
+    }
+    void clear(size_t n) { // n zeros
+        std::fill(at, at + std::min(n, mapped), 0);
+        resize(n);
+    }
+    void swap(Space & o) { std::swap(at, o.at); std::swap(words, o.words); std::swap(mapped, o.mapped); }
+};
+
 // Buffers survive between checks on a thread, values and code do not.
-struct Buffers { std::vector<Word> heap, spare, stack, code, glob, memo; };
+struct Buffers { Space heap, spare, stack, memo; std::vector<Word> code, glob; };
 static thread_local Buffers pool;
 
 constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13, max_stack = 1 << 24;
-constexpr size_t retained = 1 << 20;
+constexpr size_t retained = 1 << 20, state_words = 20;
 // Table of shared calls, see machine.blood: counters, then entries of four words.
 constexpr size_t memo_sites = 4096, first_memo = 4 << 12, max_memo = 4 << 18;
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
 constexpr Word steps_per_node = 128;     // of translation, by time
 
+// Lean only exports a function that adds one heartbeat. A scope_heartbeat saves
+// the counter and sets a new value, which stays if the scope never ends.
+template<size_t flet<size_t>::* field> struct Saved { friend size_t saved(flet<size_t> const & f) { return f.*field; } };
+size_t saved(flet<size_t> const & f);
+template struct Saved<&flet<size_t>::m_old_value>;
+static void charge(size_t heartbeats) {
+    size_t now;
+    {
+        scope_heartbeat probe(0);
+        now = saved((flet<size_t> const &) probe); // the base is private
+    }
+    alignas(scope_heartbeat) char lasting[sizeof(scope_heartbeat)];
+    new (lasting) scope_heartbeat(now + heartbeats);
+}
+
 struct Machine {
     environment env;
-    std::vector<Word> code, glob, heap, spare, stack, regs, memo;
+    std::vector<Word> code, glob, regs;
+    Space heap, spare, stack, memo;
     Arena arena;
     unsigned sites = 0;              // calls that may use the memo table
     size_t kept = 0;                 // live words after the last collection
-    Word st[16];
+    Word st[state_words];
     std::vector<expr> sources;       // expression behind a pending global
     std::vector<char> named;         // global is a constant
     std::unordered_map<name, unsigned, NameHash> names;
@@ -107,11 +169,11 @@ struct Machine {
     explicit Machine(environment const & e): env(e), regs(512, 1) {
         heap.swap(pool.heap); spare.swap(pool.spare); stack.swap(pool.stack);
         code.swap(pool.code); glob.swap(pool.glob); memo.swap(pool.memo);
-        if (heap.size() < first_heap) heap.assign(first_heap, 0);
+        if (heap.size() < first_heap) heap.resize(first_heap);
         if (stack.size() < first_stack) stack.resize(first_stack);
-        code.clear(); glob.clear(); memo.clear();
+        code.clear(); glob.clear(); memo.resize(0);
         code.push_back(0);
-        std::fill(st, st + 16, 0);
+        std::fill(st, st + state_words, 0);
         st[4] = 1;
         for (int i = 0; i < 2; ++i) add_global(Unavailable, 0, 0, 0, expr(), false);
         if (!standard(env)) credit = 0;
@@ -119,12 +181,9 @@ struct Machine {
     ~Machine() {
         if (debug) for (size_t i = 0; i < sites && i < memo.size(); ++i)
             if (memo[i]) std::cerr << "machine: site " << i << " lookups=" << (memo[i] & 0xffffffff) << " hits=" << (memo[i] >> 32) << "\n";
-        if (heap.size() > retained) std::vector<Word>().swap(heap);
-        if (spare.size() > retained) std::vector<Word>().swap(spare);
-        if (stack.size() > retained) std::vector<Word>().swap(stack);
+        for (Space * p : {&heap, &spare, &stack, &memo}) if (p->size() > retained) p->release();
         if (code.capacity() > retained) std::vector<Word>().swap(code);
         if (glob.capacity() > retained) std::vector<Word>().swap(glob);
-        if (memo.capacity() > retained) std::vector<Word>().swap(memo);
         heap.swap(pool.heap); spare.swap(pool.spare); stack.swap(pool.stack);
         code.swap(pool.code); glob.swap(pool.glob); memo.swap(pool.memo);
     }
@@ -376,86 +435,189 @@ struct Machine {
         if (count != len) throw Unsupported();
     }
 
+    Word kind(Word w) const { return (w & 7) == 0 ? heap[w >> 3] & 15 : 0; }
     bool is_nat(Word w) const {
-        return (w & 1) || (w & 7) == 6 || ((w & 7) == 0 && ((heap[w >> 3] & 15) == 6 || (heap[w >> 3] & 15) == 10));
+        Word k = kind(w);
+        return (w & 1) || (w & 7) == 6 || k == 6 || k == 10 || k == 11;
     }
-    struct Limbs { Word small; Word const * data; size_t size; };
-    // The pointers refer to `small`, the literal pool or the heap.
+    // The pointers refer to `small`, the literal pool, the heap or the arena.
+    // A shifted number has the limbs of the original, see blooded_linear.
+    struct Limbs {
+        Word small, shift;
+        Word const * data;
+        size_t size, length;
+        Limbs() {}
+        Limbs(Limbs const &) = delete;
+    };
     void limbs(Word w, Limbs & l) const {
-        l.small = w >> 1;
-        if (w & 1) { l.data = &l.small; l.size = l.small != 0; return; }
-        if ((w & 7) == 0 && (heap[w >> 3] & 15) == 10) {
-            l.data = arena.data + heap[(w >> 3) + 1];
-            l.size = heap[(w >> 3) + 2];
-            return;
-        }
-        l.data = (w & 7) == 6 ? code.data() + (w >> 3) : heap.data() + (w >> 3);
-        l.size = (w & 7) == 6 ? *l.data : *l.data >> 32;
-        ++l.data;
+        l.shift = 0;
+        Word k = kind(w);
+        Word const * p = heap.data() + (w >> 3);
+        if (w & 1) { l.small = w >> 1; l.data = &l.small; l.size = l.small != 0; }
+        else if (k == 11) { limbs(p[1], l); l.shift = p[2]; l.length = p[3]; return; }
+        else if (k == 10) { l.data = arena.data + p[1]; l.size = p[2]; }
+        else if (k == 6) { l.data = p + 1; l.size = *p >> 32; }
+        else { l.data = code.data() + (w >> 3) + 1; l.size = l.data[-1]; }
+        l.length = l.size;
+    }
+    // Returns the number of limbs, or -1.
+    static long linear(Word * out, size_t n, int op, Limbs const & x, Limbs const & y) {
+        return static_cast<long>(blooded_linear(out, n, op, x.data, x.size, x.shift, y.data, y.size, y.shift)) - 1;
     }
     nat number(Word w) const {
         if (w & 1) return nat::of_size_t(w >> 1);
         Limbs l;
         limbs(w, l);
+        std::vector<Word> copy;
+        if (l.shift) {
+            copy.resize(l.length);
+            if (linear(copy.data(), l.length, Shl, l, l) != static_cast<long>(l.length)) throw Unsupported();
+            l.data = copy.data();
+        }
         mpz_t tmp;
         mpz_init(tmp);
-        mpz_import(tmp, l.size, -1, sizeof(Word), 0, 0, l.data);
+        mpz_import(tmp, l.length, -1, sizeof(Word), 0, 0, l.data);
         nat r{mpz(tmp)};
         mpz_clear(tmp);
         return r;
     }
-    // Finish an OP instruction whose operands are too long for Blood's own
-    // loops. The limits are the kernel's. Exceeding one declines, and the
+    // Room for `size` more words on the heap and `wide` in the arena. Moves
+    // everything if there is not enough.
+    bool reserve(size_t size, size_t wide, bool & intact) {
+        if (st[4] + size <= heap.size() && wide <= arena.budget) return true;
+        st[11] = size;
+        return collect(intact);
+    }
+    // Write out the numbers that the current instruction needs in memory.
+    bool materialize(std::initializer_list<unsigned> operands, bool & intact) {
+        size_t total = 0;
+        Limbs l;
+        for (unsigned i : operands) if (kind(operand(i)) == 11) { limbs(operand(i), l); total += l.length; }
+        if (!reserve(0, total, intact)) return false;
+        for (unsigned i : operands) {
+            Word w = operand(i);
+            if (kind(w) != 11) continue;
+            limbs(w, l);
+            size_t offset = arena.allocate(l.length);
+            if (offset == Arena::none || linear(arena.data + offset, l.length, Shl, l, l) != static_cast<long>(l.length)) return false;
+            arena.commit(w >> 3, offset, l.length);
+            Word * p = heap.data() + (w >> 3);
+            p[0] = 10 | (3ULL << 32);
+            p[1] = offset;
+            p[2] = l.length;
+            p[3] = 0;
+            st[6] += l.length / 4;
+        }
+        return true;
+    }
+    // Operand i of the current instruction.
+    Word operand(unsigned i) const {
+        Word w = code[st[1] + i];
+        return (w & 7) == 4 ? regs[w >> 3] : w;
+    }
+    // Signed distance of a shift, and back.
+    static long distance(Word shift) { return shift & 1 ? -static_cast<long>(shift >> 1) : static_cast<long>(shift >> 1); }
+    static Word shift_word(long d) { return d < 0 ? 2 * static_cast<Word>(-d) + 1 : 2 * static_cast<Word>(d); }
+    static size_t bits(Limbs const & l) { return l.size ? 64 * l.size - __builtin_clzll(l.data[l.size - 1]) : 0; }
+    // k if x = 2^k, otherwise -1.
+    static long exponent(Limbs const & x) {
+        long e = static_cast<long>(blooded_exponent(x.data, x.size));
+        return e ? e - 1 + distance(x.shift) : -1;
+    }
+
+    // Finish an OP instruction whose operands are too long for the machine's
+    // own loops. The limits are the kernel's. Exceeding one declines, and the
     // ordinary path then reports the error.
     bool large_operation(bool & intact) {
         static_assert(GMP_NUMB_BITS == 64 && sizeof(mp_limb_t) == sizeof(Word));
         count(stats.host_ops, 1);
         int op = st[10];
-        auto operand = [&](size_t i) {
-            Word w = code[st[1] + i];
-            return (w & 7) == 4 ? regs[w >> 3] : w;
-        };
         Limbs x, y;
         limbs(operand(3), x);
         limbs(operand(4), y);
         size_t need, max = g_nat_max_size / sizeof(Word);
-        size_t shift = 0;
+        unsigned moved = 3; // operand of a shift
+        long by = 0, mask = -1;
         nat other;
-        switch (op) {
-        case Add: case Lor: case Xor: need = std::max(x.size, y.size) + 1; break;
-        case Sub: case Div: case Mod: need = x.size + 1; break;
-        case Mul: need = x.size + y.size; break;
-        case Land: need = std::min(x.size, y.size); break;
-        case Shr: case Shl:
-            if (!x.size || (op == Shr && (y.size > 1 || (y.size && *y.data / 64 >= x.size)))) { st[7] = immediate(0); return true; }
-            if (y.size > 1 || (y.size && *y.data > UINT_MAX)) return false; // Lean refuses this shift
-            shift = y.size ? *y.data : 0;
-            if (op == Shl && x.size * sizeof(Word) + shift / 8 + 1 > g_nat_max_size) return false;
-            need = op == Shl ? x.size + shift / 64 + 1 : x.size;
-            break;
-        case Pow: case Gcd: {
-            nat a = number(operand(3)), b = number(operand(4));
-            if (op == Pow) {
-                if (b > nat(UINT_MAX)) return false;
-                size_t k = b.get_small_value();
-                if (a > nat(1) && k && nat_size_in_bytes(a) > g_nat_max_size / k) return false;
-                other = nat(nat_pow(a.raw(), b.raw()));
-            } else other = nat(nat_gcd(a.raw(), b.raw()));
-            if (other.is_small()) { st[7] = immediate(other.get_small_value()); return true; }
-            need = nat_size_in_bytes(other) / sizeof(Word);
-            break;
+        if (op == Mul || op == Div || op == Mod) {
+            // Powers of two only move or drop bits.
+            long e = exponent(y);
+            if (e < 0 && op == Mul && (e = exponent(x)) >= 0) {
+                moved = 4;
+                limbs(operand(4), x);
+                limbs(operand(3), y);
+            }
+            if (e >= 0) {
+                if (op == Mod) mask = e; else { by = op == Mul ? e : -e; op = Shl; }
+            }
+        } else if (op == Shl || op == Shr) {
+            if (!x.size || (op == Shr && y.length > 1)) { st[7] = immediate(0); return true; }
+            Word k = y.size ? *y.data : 0;
+            if (op == Shr) k = std::min<Word>(k, 1ULL << 40);
+            else if (y.length > 1 || k > UINT_MAX || x.length * sizeof(Word) + k / 8 + 1 > g_nat_max_size) return false; // as Lean
+            by = op == Shl ? static_cast<long>(k) : -static_cast<long>(k);
+            op = Shl;
         }
-        default: return false;
+        if (op == Shl) {
+            // Shifts add up, unless the first one dropped bits that the second would need.
+            long before = distance(x.shift), size = static_cast<long>(bits(x)) + before + by;
+            if (before < 0 && by > 0) { st[0] = 0; return materialize({moved}, intact); }
+            if (!x.size || size <= 0) { st[7] = immediate(0); return true; }
+            need = (size + 63) / 64;
+            x.shift = shift_word(before + by);
+            if (need > max) return false;
+            // Leave a long result to the operation that uses it, but do not keep
+            // a much longer number alive for it.
+            if (need >= Arena::wide && 2 * need > x.size) {
+                if (!reserve(4, 0, intact)) return false;
+                Word base = operand(moved);
+                if (kind(base) == 11) base = heap[(base >> 3) + 1];
+                Word * p = heap.data() + st[4];
+                p[0] = 11 | (3ULL << 32);
+                p[1] = base;
+                p[2] = x.shift;
+                p[3] = need;
+                st[7] = st[4] << 3;
+                st[4] += 4;
+                st[6] += 2;
+                return true;
+            }
+        } else if (mask >= 0) {
+            need = std::min<size_t>(x.length, (mask + 63) / 64);
+            if (!need) { st[7] = immediate(0); return true; }
+        } else {
+            bool pass = op == Add || op == Sub || op == Land || op == Lor || op == Xor;
+            if (!pass && (x.shift || y.shift)) { st[0] = 0; return materialize({3, 4}, intact); }
+            switch (op) {
+            case Add: case Lor: case Xor: need = std::max(x.length, y.length) + 1; break;
+            case Sub: need = x.length; break;
+            case Land: need = std::min(x.length, y.length); break;
+            case Div: case Mod: need = x.size + 1; break;
+            case Mul: need = x.size + y.size; break;
+            case Pow: case Gcd: {
+                nat a = number(operand(3)), b = number(operand(4));
+                if (op == Pow) {
+                    if (b > nat(UINT_MAX)) return false;
+                    size_t k = b.get_small_value();
+                    if (a > nat(1) && k && nat_size_in_bytes(a) > g_nat_max_size / k) return false;
+                    other = nat(nat_pow(a.raw(), b.raw()));
+                } else other = nat(nat_gcd(a.raw(), b.raw()));
+                if (other.is_small()) { st[7] = immediate(other.get_small_value()); return true; }
+                need = nat_size_in_bytes(other) / sizeof(Word);
+                break;
+            }
+            default: return false;
+            }
         }
         if (need > max + 2) return false;
-        st[6] += op == Mul || op == Div || op == Mod || op == Gcd ? need / 4 + std::min<size_t>(64, std::min(x.size, y.size)) * need / 16 : need / 4;
-        size_t space = need >= Arena::wide ? Arena::wide + 1 : need + 2, offset = Arena::none;
-        if (st[4] + space > heap.size() || need > arena.budget) {
-            st[11] = space;
-            if (!collect(intact)) return false;
-            limbs(operand(3), x);
-            limbs(operand(4), y);
-        }
+        st[6] += op == Mul || op == Div || op == Gcd || (op == Mod && mask < 0) ? need / 4 + std::min<size_t>(64, std::min(x.size, y.size)) * need / 16 : need / 4;
+        size_t offset = Arena::none;
+        Word shift = x.shift;
+        if (!reserve(need >= Arena::wide ? Arena::wide + 1 : need + 2, need >= Arena::wide ? need : 0, intact)) return false;
+        // A collection moves the operands.
+        limbs(operand(moved), x);
+        limbs(operand(moved == 3 ? 4 : 3), y);
+        x.shift = shift;
         Word * out = heap.data() + st[4] + 1;
         if (need >= Arena::wide) {
             offset = arena.allocate(need);
@@ -463,53 +625,30 @@ struct Machine {
             out = arena.data + offset;
         }
         size_t n = 0;
-        auto widen = [&](Limbs const & l, size_t from) { std::copy(l.data + from, l.data + l.size, out + from); };
+        auto copy = [&] { std::copy(x.data, x.data + x.size, out); n = x.size; };
         Limbs const & a = x.size >= y.size ? x : y;
         Limbs const & b = x.size >= y.size ? y : x;
         switch (op) {
-        case Add:
-            n = a.size;
-            if (b.size) out[n] = mpn_add(out, a.data, a.size, b.data, b.size); else { widen(a, 0); out[n] = 0; }
-            ++n; break;
-        case Sub: {
-            bool less = x.size < y.size || (x.size == y.size && x.size && mpn_cmp(x.data, y.data, x.size) < 0);
-            if (less) break;
-            n = x.size;
-            if (y.size) mpn_sub(out, x.data, x.size, y.data, y.size); else widen(x, 0);
-            break;
-        }
         case Mul: if (b.size) { n = need; mpn_mul(out, a.data, a.size, b.data, b.size); } break;
         case Div: case Mod: {
-            if (!y.size) { if (op == Mod) { n = x.size; widen(x, 0); } break; }
-            if (x.size < y.size) { if (op == Mod) { n = x.size; widen(x, 0); } break; }
+            if (mask >= 0) {
+                if (linear(out, need, Shl, x, x) < 0) return false;
+                if (mask / 64 < static_cast<long>(need)) out[mask / 64] &= (1ULL << mask % 64) - 1;
+                n = need;
+                break;
+            }
+            if (!y.size || x.size < y.size) { if (op == Mod) copy(); break; }
             std::vector<Word> rest(op == Div ? y.size : x.size - y.size + 1);
             if (op == Div) { n = x.size - y.size + 1; mpn_tdiv_qr(out, rest.data(), 0, x.data, x.size, y.data, y.size); }
             else { n = y.size; mpn_tdiv_qr(rest.data(), out, 0, x.data, x.size, y.data, y.size); }
             break;
         }
-        case Land: n = b.size; if (n) mpn_and_n(out, a.data, b.data, n); break;
-        case Lor: case Xor:
-            n = a.size;
-            if (b.size) { if (op == Lor) mpn_ior_n(out, a.data, b.data, b.size); else mpn_xor_n(out, a.data, b.data, b.size); }
-            widen(a, b.size);
-            break;
-        case Shl: {
-            if (!x.size) break;
-            size_t words = shift / 64, bits = shift % 64;
-            n = need;
-            if (bits) out[words + x.size] = mpn_lshift(out + words, x.data, x.size, bits);
-            else { std::copy(x.data, x.data + x.size, out + words); out[words + x.size] = 0; }
-            std::fill(out, out + words, 0);
-            break;
+        case Pow: case Gcd: n = need; export_limbs(other, out, n); break;
+        default: {
+            long r = linear(out, need, op, x, y);
+            if (r < 0) return false;
+            n = r;
         }
-        case Shr: {
-            size_t words = shift / 64, bits = shift % 64;
-            if (words >= x.size) break;
-            n = x.size - words;
-            if (bits) mpn_rshift(out, x.data + words, n, bits); else std::copy(x.data + words, x.data + x.size, out);
-            break;
-        }
-        default: n = need; export_limbs(other, out, n); break;
         }
         while (n && !out[n - 1]) --n;
         if (n > max) return false;
@@ -578,13 +717,13 @@ struct Machine {
         st[14] = weight > (1u << 24) ? 2 : weight > (1u << 21) ? 1 : 0;
         if (spare.size() < heap.size()) spare.resize(heap.size());
         Word live = blooded_collect(code.data(), code.size(), glob.data(), glob.size(), heap.data(), heap.size(),
-            spare.data(), spare.size(), stack.data(), stack.size(), regs.data(), regs.size(), st, 16, memo.data(), memo.size(), wide(), arena.top);
+            spare.data(), spare.size(), stack.data(), stack.size(), regs.data(), regs.size(), st, state_words, memo.data(), memo.size(), wide(), arena.top);
         if (blood_last_trap_code() || !live) {
             if (debug) std::cerr << "machine: collection failed: " << blood_last_trap_msg() << "\n";
             intact = false;
             return false;
         }
-        if (!arena.blocks.empty()) arena.sweep(heap.data(), live);
+        if (!arena.blocks.empty()) arena.sweep(heap.data(), live + memo.size() / 8);
         heap.swap(spare);
         count(stats.collections, 1);
         count(stats.copied_words, live);
@@ -606,26 +745,27 @@ struct Machine {
         return true;
     }
 
-    void clear_memo() { std::fill(memo.begin(), memo.end(), 0); }
+    void clear_memo() { memo.clear(memo.size()); }
     // Every entry of a larger table comes from the old set with the same hash.
     void grow_memo() {
         size_t entries = memo.size() - memo_sites;
         st[13] = 0;
         if (entries >= max_memo) return;
-        std::vector<Word> next(memo_sites + 4 * entries, 0);
-        std::copy(memo.begin(), memo.begin() + memo_sites, next.begin());
+        Space next;
+        next.resize(memo_sites + 4 * entries);
+        std::copy(memo.data(), memo.data() + memo_sites, next.data());
         for (size_t i = memo_sites; i < memo.size(); i += 4) {
             if (!memo[i]) continue;
             size_t at = memo_sites + ((memo[i] >> 2) % (4 * entries / 8)) * 8;
             if (next[at]) at += 4;
-            std::copy(memo.begin() + i, memo.begin() + i + 4, next.begin() + at);
+            std::copy(memo.data() + i, memo.data() + i + 4, next.data() + at);
         }
         memo.swap(next);
     }
     // Leave an unfinished run. Usually everything evaluated so far stays valid.
     void abandon(bool intact) {
         if (intact && blooded_unwind(code.data(), code.size(), glob.data(), glob.size(), heap.data(), heap.size(),
-                stack.data(), stack.size(), st, 16) && !blood_last_trap_code()) return;
+                stack.data(), stack.size(), st, state_words) && !blood_last_trap_code()) return;
         lost += st[6] - since;
         since = st[6];
         forget();
@@ -633,7 +773,7 @@ struct Machine {
     // Forget all values but atoms. The others may refer to suspensions that
     // were interrupted.
     void forget() {
-        st[3] = 0; st[4] = 1; st[5] = 0; st[13] = 0;
+        st[3] = 0; st[4] = 1; st[5] = 0; st[13] = 0; st[16] = 0;
         if (!arena.blocks.empty()) arena.clear();
         clear_memo();
         for (size_t g = 0; g < glob.size(); g += 4) {
@@ -695,7 +835,7 @@ struct Machine {
             check_system("blooded: machine", true);
             if (st[13] > (memo.size() - memo_sites) / 8 && !memo.empty()) grow_memo();
             Word status = blooded_run(code.data(), code.size(), glob.data(), glob.size(), heap.data(), heap.size(),
-                stack.data(), stack.size(), regs.data(), regs.size(), st, 16, memo.data(), memo.size(), wide(), arena.top, chunk);
+                stack.data(), stack.size(), regs.data(), regs.size(), st, state_words, memo.data(), memo.size(), wide(), arena.top, chunk);
             if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); return none_expr(); }
             if (status == 0) { reason = "malformed code"; return none_expr(); }
             intact = true;
@@ -709,7 +849,7 @@ struct Machine {
             if (status == 2) continue;
             if (status == 3) {
                 compile(st[7]);
-                if (sites && memo.empty()) memo.resize(memo_sites + first_memo);
+                if (sites && memo.empty()) memo.clear(memo_sites + first_memo);
                 st[6] += 256 + work;
                 work = 0;
             } else if (status == 4) {
@@ -718,7 +858,11 @@ struct Machine {
                 if (stack.size() >= max_stack) { reason = "stack limit"; return none_expr(); }
                 stack.resize(stack.size() * 2);
             } else if (status == 6) {
-                if (!large_operation(intact)) { reason = "large operation"; return none_expr(); }
+                if (!large_operation(intact)) {
+                    reason = "large operation";
+                    if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); }
+                    return none_expr();
+                }
             } else {
                 if (debug) explain();
                 return none_expr();
@@ -753,7 +897,7 @@ struct Machine {
             Word again = std::min(spent, lost);
             lost -= again;
             credit -= static_cast<long>(again);
-            if (get_max_heartbeat()) for (Word i = spent / steps_per_heartbeat; i > 0; --i) inc_heartbeat();
+            if (get_max_heartbeat()) charge(spent / steps_per_heartbeat);
         } else {
             credit -= static_cast<long>(spent) + 1000;
             count(stats.declined, 1);

@@ -18,7 +18,7 @@ Leave the variable unset for timings. The added atomics affect the hot path.
   Blood and results that the bridge could not interpret. The second
   should always be zero.
 - `steps` counts instructions. `host_ops` counts operations on long numbers
-  sent to GMP. `units` and `code_words` describe the translated code.
+  that leave the machine's main loop. `units` and `code_words` describe the translated code.
 - `collections`, `copied_words` and `heap_peak_words` describe the heap. The peak
   is the largest heap of one type checker in 8-byte words.
 
