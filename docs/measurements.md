@@ -160,3 +160,33 @@ host competed for resources. Compare modes within this experiment only.
 The small prefix timing difference needs more runs on an idle host.
 Compact caching remains opt-in because other proofs may repeatedly need
 evicted results.
+
+## Compare separate builds
+
+Save the unmodified build at revision `1459aa2` as `.build/baseline-1459aa2`.
+Use [compare.py](../scripts/compare.py) for comparisons between two binaries in
+`blood` mode. Both use the same file, imports, thread count and cache policy.
+It clears inherited `BLOODED_*` options, checks the file and executable digests
+before and after the run, warms both binaries, then reverses their order for
+each pair. The two binary paths must stay fixed until the run finishes.
+Linux `wait4` supplies CPU time and peak RSS with no polling. As with
+`benchmark.py`, use only trusted inputs that should pass.
+
+```sh
+scripts/compare.py benchmarks/Packed.lean --pairs 6 --threads 2
+scripts/compare.py benchmarks/Packed.lean --candidate .build/blooded-lean --trace-overhead --pairs 4
+```
+
+The second command uses a single executable with and without `BLOODED_TRACE`.
+The `outer_find` and `core_find` sections measure the two normalization
+cache lookups, including the compact table if enabled. `power` measures
+Nat exponentiation after normalizing both operands. `wide_shifts` counts
+right shifts of non-immediate Nats and `shift_bytes` sums the runtime's
+size estimates of their results. This sum does not measure peak memory.
+
+Before optimizing these shifts, [four pairs](../benchmarks/results/2026-12-29-packed-trace.jsonl)
+on two cores showed median wall times of 0.633 s without tracing and 0.857 s
+with tracing. One traced run recorded 323,766 core and 79,442 outer lookups
+and 7,001 large shifts with 82,147,984 bytes of results. Timers themselves
+affect these short sections. Use them for finding work to eliminate, and keep
+them disabled when reporting speedups.

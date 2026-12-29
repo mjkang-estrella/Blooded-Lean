@@ -37,21 +37,24 @@
      scope_rec_depth guard;
      check_system("type checker: whnf", /* do_check_interrupted */ true);
  
-@@ -488,9 +487,10 @@
+@@ -488,9 +487,13 @@
      }
  
      // check cache
 -    auto it = m_st->m_whnf_core.find(e);
 -    if (it != m_st->m_whnf_core.end())
 -        return it->second;
-+    if (auto v = blooded::lookup(this, m_st->m_whnf_core, e)) {
-+        if (blooded::trace) ++blooded::local.hits;
-+        return *v;
++    {
++        blooded::Scope find(blooded::core_find);
++        if (auto v = blooded::lookup(this, m_st->m_whnf_core, e)) {
++            if (blooded::trace) ++blooded::local.hits;
++            return *v;
++        }
 +    }
  
      // do the actual work
      expr r;
-@@ -513,6 +513,7 @@
+@@ -513,6 +516,7 @@
          expr f0 = get_app_rev_args(e, args);
          expr f = whnf_core(f0, cheap_rec, cheap_proj);
          if (is_lambda(f)) {
@@ -59,7 +62,7 @@
              unsigned m = 1;
              unsigned num_args = args.size();
              while (is_lambda(binding_body(f)) && m < num_args) {
-@@ -524,6 +525,7 @@
+@@ -524,6 +528,7 @@
                            cheap_rec, cheap_proj);
          } else if (f == f0) {
              if (auto r = reduce_recursor(e, cheap_rec, cheap_proj)) {
@@ -67,7 +70,7 @@
                  if (m_diag) {
                      auto f = get_app_fn(e);
                      if (is_constant(f))
-@@ -545,7 +547,7 @@
+@@ -545,7 +550,7 @@
      }
  
      if (!cheap_rec && !cheap_proj) {
@@ -76,7 +79,7 @@
      }
      return r;
  }
-@@ -587,6 +589,7 @@
+@@ -587,6 +592,7 @@
  
  /* Unfold head(e) if it is a constant */
  optional<expr> type_checker::unfold_definition(expr const & e) {
@@ -84,15 +87,28 @@
      if (is_app(e)) {
          expr f0 = get_app_fn(e);
          if (auto f  = unfold_definition_core(f0)) {
-@@ -648,6 +651,7 @@
+@@ -648,7 +654,12 @@
      if (!is_nat_lit_ext(arg2)) return none_expr();
      nat v1 = get_nat_val(arg1);
      nat v2 = get_nat_val(arg2);
 +    blooded::Scope measure(blooded::arithmetic);
      nat r(f(v1.raw(), v2.raw()));
++    if (blooded::trace && !v1.is_small() && app_fn(app_fn(e)) == *g_nat_shiftRight) {
++        ++blooded::local.wide_shifts;
++        blooded::local.shift_bytes += nat_size_in_bytes(r);
++    }
      // `add`/`sub`/`mul` can accumulate large numerals in a recursor loop. Their
      // operands are already bounded, so computing `r` is cheap; reject once the
-@@ -700,6 +704,7 @@
+     // result itself exceeds the size limit.
+@@ -662,6 +673,7 @@
+     if (!is_nat_lit_ext(arg1)) return none_expr();
+     expr arg2 = whnf(app_arg(e));
+     if (!is_nat_lit_ext(arg2)) return none_expr();
++    blooded::Scope measure(blooded::power);
+     nat base = get_nat_val(arg1);
+     nat exp  = get_nat_val(arg2);
+     size_t k = get_count_arg(env(), exp, "Nat.pow");
+@@ -700,6 +712,7 @@
  }
  
  optional<expr> type_checker::reduce_nat(expr const & e) {
@@ -100,7 +116,7 @@
      unsigned nargs = get_app_num_args(e);
      if (nargs == 1) {
          expr const & f = app_fn(e);
-@@ -714,26 +719,40 @@
+@@ -714,26 +727,40 @@
      } else if (nargs == 2) {
          expr const & f = app_fn(app_fn(e));
          if (!is_constant(f)) return none_expr();
@@ -129,8 +145,8 @@
 +        if (f == *g_nat_shiftRight) return reduce_bin_nat_op(blooded::operation<13>(lean_nat_shiftr), e);
      }
      return none_expr();
-+}
-+
+ }
+ 
 +#include "fold.inc"
 +#include "specialize.inc"
 +
@@ -142,25 +158,30 @@
 +    flet<specialize::Cache *> install(specialize::current, &cache);
 +    flet<names const *> updt(m_lparams, &lps);
 +    return infer_type_core(e, false);
- }
- 
++}
++
  /** \brief Put expression \c t in weak head normal form */
  expr type_checker::whnf(expr const & e) {
 +    blooded::Scope measure(blooded::whnf);
      // Do not cache easy cases
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort: case expr_kind::MVar: case expr_kind::Pi:
-@@ -753,11 +772,25 @@
+@@ -752,12 +779,29 @@
+     }
  
      // check cache
-     auto it = m_st->m_whnf.find(e);
+-    auto it = m_st->m_whnf.find(e);
 -    if (it != m_st->m_whnf.end())
-+    if (it != m_st->m_whnf.end()) {
-+        if (blooded::trace) ++blooded::local.hits;
-         return it->second;
--
+-        return it->second;
++    {
++        blooded::Scope find(blooded::outer_find);
++        auto it = m_st->m_whnf.find(e);
++        if (it != m_st->m_whnf.end()) {
++            if (blooded::trace) ++blooded::local.hits;
++            return it->second;
++        }
 +    }
-+
+ 
 +    if (blooded::mode != blooded::Mode::original && !fold::active) {
 +        if (auto r = specialize::run(*this, e)) {
 +            m_st->m_whnf.insert(mk_pair(e, *r));
@@ -178,7 +199,7 @@
          expr t1 = whnf_core(t);
          if (auto v = reduce_native(env(), t1)) {
              m_st->m_whnf.insert(mk_pair(e, *v));
-@@ -1323,6 +1356,9 @@
+@@ -1323,6 +1367,9 @@
      mark_persistent(g_bool_true->raw());
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
@@ -188,7 +209,7 @@
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
      g_nat_succ     = new_persistent_expr_const({"Nat", "succ"});
      g_nat_add      = new_persistent_expr_const({"Nat", "add"});
-@@ -1351,6 +1387,8 @@
+@@ -1351,6 +1398,8 @@
      delete g_eager_reduce;
      delete g_dont_care;
      delete g_nat_succ;

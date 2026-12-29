@@ -1,0 +1,6 @@
+{"source": "Packed.lean", "sha256": "42662fb01f6a9a95f092ea9c9ece3d5c25a5a2b88a658040db2055329a30d2bc", "builds": {"plain": "318a323d4e3f3fe4731ff9942ff17baf033f1b7b8a110d9eaed86889b171008f", "trace": "318a323d4e3f3fe4731ff9942ff17baf033f1b7b8a110d9eaed86889b171008f"}, "threads": 2, "cache": "standard", "warmups": 1, "pairs": 4, "affinity": [12, 13]}
+{"plain": {"wall_s": 0.629209, "max_rss_kib": 611648, "cpu_s": 0.622612}, "trace": {"wall_s": 0.712668, "max_rss_kib": 611320, "cpu_s": 0.709969}}
+{"trace": {"wall_s": 0.777081, "max_rss_kib": 618528, "cpu_s": 0.777001}, "plain": {"wall_s": 0.63613, "max_rss_kib": 618912, "cpu_s": 0.640894}}
+{"plain": {"wall_s": 0.601195, "max_rss_kib": 617512, "cpu_s": 0.606724}, "trace": {"wall_s": 1.183931, "max_rss_kib": 607092, "cpu_s": 1.176542}}
+{"trace": {"wall_s": 0.936745, "max_rss_kib": 610612, "cpu_s": 0.933954}, "plain": {"wall_s": 0.654155, "max_rss_kib": 618876, "cpu_s": 0.658406}}
+{"median": {"plain": {"wall_s": 0.6326695, "max_rss_kib": 618194.0, "cpu_s": 0.631753}, "trace": {"wall_s": 0.856913, "max_rss_kib": 610966.0, "cpu_s": 0.8554775}}, "median_paired_speedup": 0.75847}
