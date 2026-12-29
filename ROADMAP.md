@@ -4,23 +4,16 @@
 
 - [x] Rebuild the pinned Lean type checker and relink the official release archives.
 - [x] Use a single native process with a Blood static library.
-- [x] Connect nine small Nat operations and preserve large-number fallback.
-- [x] Compare modes on valid and invalid proofs and test injected failures.
-- [x] Measure a prefix of the A038098 workload using precompiled imports.
+- [x] Evaluate closed Nat and Bool computations with one abstract machine. It
+      replaces the earlier separate paths for arithmetic, folds, lists and shifts.
+- [x] Compare modes with official Lean on valid, invalid and random programs.
+- [x] Test injected wrong results and traps.
 
-## Before expanding the trusted surface
+## Next
 
-- [x] Measure normalization, recursor dispatch, unfolding and arithmetic time.
-- [x] Batch supported Nat.rec steps and reuse partially evaluated list programs.
-- [x] Compare resident memory and anonymous PSS with optional compact caching.
-- [x] Measure cache lookup time separately and isolate instrumentation overhead.
-- [ ] Test stricter heartbeat and depth limits and cancellation during active reductions.
-- [ ] Replay complete A038098, A256544 and Erdős–Moser proofs and an ordinary
-      Mathlib corpus on identical hardware, imports and thread settings.
-- [x] Test false recursive proofs, runtime error fallback and overloaded operators.
-- [ ] Keep default verification on the official toolchain. Investigate any
-      disagreement before expanding coverage.
+- [ ] Measure large proofs against official Lean and commit `1459aa2`.
+- [ ] Support `HEq.rec`, `True.rec` and other uses of rule K if real proofs need them.
+- [ ] Study terms with free variables, where Lean's own reduction still runs.
 
-The proposed experimental targets are at least 2× for a measured kernel hotspot,
-1.5× end to end on computation-heavy proofs and at most 5% regression on ordinary
-files. These are goals. No speed threshold is enforced in shared-runner CI.
+Extending the machine to general conversion or type inference would need its own
+trust argument. Upstream changes to Lean need a new patch and a full test run.

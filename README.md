@@ -1,8 +1,9 @@
 # Blooded-Lean
 
-An experimental build of Lean 4.33.1 that runs selected recursive computations
-in Blood during kernel checking. It supports bounded natural-number folds and
-repeated evaluation over a fixed list, alongside nine scalar operations.
+An experimental build of Lean 4.33.1 that evaluates closed computations in
+Blood during kernel checking. A lazy abstract machine takes over proofs by
+`decide +kernel` and similar reductions to a number or a truth value. Lean still
+does everything else, including type checking and all terms the machine declines.
 
 ## Try it on Linux x86-64
 
@@ -32,9 +33,9 @@ packages are installed by either script.
 
 | `BLOODED_KERNEL` | Behavior |
 | --- | --- |
-| `original` (default) | Run Lean arithmetic in the locally rebuilt executable. |
+| `original` (default) | Use Lean's own reduction in the locally rebuilt executable. |
 | `shadow` | Compare both results, report mismatches and return Lean's value. |
-| `blood` | Use the Blood result on supported inputs. This extends the trusted code base. |
+| `blood` | Use the machine's result on supported terms. This extends the trusted code base. |
 
 Use **unmodified official Lean** for final verification. This executable is for
 experiments with trusted source files. Keep its outputs separate from production
@@ -58,34 +59,23 @@ scripts/benchmark.py --compare-cache --pairs 4
 
 ## Where the replacement happens
 
-[Lean patch](patches/lean-4.33.1.patch) → [C++ adapter](bridge/adapter.hpp)
-→ [Blood arithmetic](kernel/natural.blood).
+[Lean patch](patches/lean-4.33.1.patch) → [compiler](bridge/translate.inc)
+and [bridge](bridge/machine.inc) in C++ → [abstract machine](kernel/machine.blood)
+in Blood.
 
-At weak-head normalization the bridge recognizes two closed computation shapes.
+The kernel hands over a closed term when it compares it with a literal or reduces
+a primitive Nat operation. The bridge translates the constants it uses and
+passes arrays of integers through a C ABI. The machine evaluates the term with
+its own heap, stack and garbage collector. See
+[the machine](docs/reduction.md) for details.
 
-- [Nat.rec](bridge/fold.inc) compiles a constant-motive fold step once and
-  runs [Blood bytecode](kernel/reduction.blood) in chunks of up to 256 steps.
-- [List.brecOn](bridge/specialize.inc) asks Lean to unfold a fixed list with
-  one symbolic Nat input. The residual arithmetic program can then serve
-  many inputs within one declaration check.
-
-For individual arithmetic operations, Lean reduces each argument to a
-literal. When both are below 2³¹, the adapter
-passes two integers and an opcode through a C ABI. The Blood implementation
-uses [BLean's small_operation](https://github.com/querygraph/blean/blob/bccef604228d471ac95bc7340c908374f130a11d/kernel/natural.blood)
-for add, saturating subtraction, multiplication, division, modulo, bitwise AND,
-OR, XOR and right shift. This scalar path defers larger arguments to Lean.
-The surrounding expression construction and numeral size checks remain in place.
-No proof export or separate verifier process is involved.
-
-The scalar operation is adapted from BLean. The two recursive paths were
-developed here. Lean still handles all unsupported recursion, definitional
-equality, type checking, environment updates and declaration acceptance.
-The source patch is applied to a private copy. The build links the modified type checker ahead of the upstream archive.
+The source patch is applied to a private copy. The build links the modified
+type checker ahead of the upstream archive. No proof export or separate verifier
+process is involved.
 
 ## Validation and next steps
 
-- [Reduction engine](docs/reduction.md)
+- [The abstract machine](docs/reduction.md)
 - [Measurement notes and local results](docs/measurements.md)
 - [Trust boundary and test strategy](docs/trust.md)
 - [Phase 1 milestones](ROADMAP.md)

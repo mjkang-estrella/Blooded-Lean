@@ -1,0 +1,756 @@
+// Included in namespace lean, inside namespace machine, after Machine.
+static unsigned lambda_depth(expr const & e) { return Machine::lambdas(e); }
+
+// The step functions of a recursor receive the fields and then one recursive
+// result per recursive field. A loop is only needed if some result is used.
+static bool uses_recursion(Recursor const & r, Val const * minors) {
+    for (size_t j = 0; j < r.rules.size(); ++j) {
+        unsigned k = r.rules[j].recursive, n = r.rules[j].fields + k;
+        if (!k) continue;
+        Val const & minor = minors[r.rules[j].minor];
+        if (minor.bind >= 0) return true;
+        expr const * e = &minor.e;
+        for (unsigned i = 0; i < n; ++i) {
+            if (!is_lambda(*e)) return true;
+            e = &binding_body(*e);
+        }
+        for (unsigned i = 0; i < k; ++i) if (has_loose_bvar(*e, i)) return true;
+    }
+    return false;
+}
+
+static Val apply_rule(Compiler & c, Recursor const & r, unsigned j, std::vector<Val> const & fixed, std::vector<Val> const & fields) {
+    expr const * e = &r.rules[j].rhs;
+    int env = -1;
+    for (auto const & v : fixed) { env = c.extend(env, v); e = &binding_body(*e); }
+    for (auto const & v : fields) { env = c.extend(env, v); e = &binding_body(*e); }
+    return {-1, *e, has_loose_bvars(*e) ? env : -1};
+}
+// Parameters and motives only label types. Step functions keep their values.
+static std::vector<Val> fixed_arguments(Recursor const & r, std::vector<Val> const & args) {
+    std::vector<Val> fixed;
+    for (unsigned i = 0; i < r.params + r.motives; ++i) fixed.push_back(Compiler::junk());
+    for (unsigned i = 0; i < r.minors; ++i) fixed.push_back(args[args.size() - 1 - fixed.size()]);
+    return fixed;
+}
+
+Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode) {
+    while (true) {
+        spend();
+        if (v.bind >= 0) {
+            Binding const & x = bindings[v.bind];
+            if (x.data && mode == Mode::Peek) { v = Val(x.value); continue; }
+            if (!x.delayed || has_operand(b, v.bind)) return {Kind::Variable, v};
+            if ((x.once && single_entry(&b, x.owner)) || (mode == Mode::Tail && x.owner == &b)) {
+                Val next = x.value;
+                v = next;
+                continue;
+            }
+            return {Kind::Variable, v};
+        }
+        expr const e = strip(v.e);
+        auto sub = [&](expr const & s) { return closure(s, v.env); };
+        switch (e.kind()) {
+        case expr_kind::BVar: v = sub(e); continue;
+        case expr_kind::MData: continue;
+        case expr_kind::Lit: return {Kind::Literal, {-1, e, -1}};
+        case expr_kind::Sort: case expr_kind::Pi: return {Kind::Junk, v};
+        case expr_kind::FVar: case expr_kind::MVar: throw Unsupported();
+        case expr_kind::App: args.push_back(sub(app_arg(e))); v = sub(app_fn(e)); continue;
+        case expr_kind::Lambda: {
+            if (args.empty()) return {Kind::Lambda, {-1, e, v.env}};
+            Val a = args.back();
+            args.pop_back();
+            int env = extend(v.env, bind(b, a, binding_body(e)));
+            v = closure(binding_body(e), env);
+            continue;
+        }
+        case expr_kind::Let: {
+            int env = extend(v.env, bind(b, sub(let_value(e)), let_body(e)));
+            v = closure(let_body(e), env);
+            continue;
+        }
+        case expr_kind::Const: {
+            if (e == *g_nat_zero) return {Kind::Literal, {-1, mk_lit(lean::literal(nat())), -1}};
+            Constant_ const & info = m.constant(const_name(e));
+            v = {-1, e, -1};
+            if (info.op != None) {
+                size_t need = info.op == Succ ? 1 : 2;
+                if (args.size() > need) throw Unsupported();
+                return {args.size() == need ? Kind::Prim : Kind::Global, v, &info};
+            }
+            switch (info.kind) {
+            case Constant_::Definition:
+                if (args.size() >= info.arity && inlines && (info.inlined ||
+                        std::any_of(args.begin(), args.end(), [&](Val const & a) { return fragile(a); }))) {
+                    --inlines;
+                    v = {-1, info.value, -1};
+                    continue;
+                }
+                return {Kind::Global, v, &info};
+            case Constant_::Ctor: return {args.size() >= info.arity ? Kind::Ctor : Kind::Global, v, &info};
+            case Constant_::Lift: return {args.size() >= info.arity ? Kind::Lift : Kind::Global, v, &info};
+            case Constant_::Other: return {Kind::Global, v, &info};
+            case Constant_::Rec: break;
+            }
+            if (args.size() < info.arity) return {Kind::Global, v, &info};
+            Recursor const & r = *info.rec;
+            auto fixed = fixed_arguments(r, args);
+            if (r.k) {
+                // Eq.rec at syntactically equal indices.
+                if (!r.equality || !(args[args.size() - 2] == args[args.size() - r.major])) return {Kind::Case, v, &info};
+                Val minor = fixed.back();
+                args.resize(args.size() - info.arity);
+                v = minor;
+                continue;
+            }
+            std::vector<Val> inner;
+            Head h = expose(b, args[args.size() - 1 - r.major], inner, Mode::Peek);
+            int rule = -1;
+            std::vector<Val> fields;
+            if (h.kind == Kind::Ctor && !r.nat && inner.size() == h.info->arity) {
+                rule = h.info->index;
+                for (unsigned i = h.info->params; i < h.info->arity; ++i) fields.push_back(inner[inner.size() - 1 - i]);
+            } else if (r.nat && h.kind == Kind::Literal && is_nat_lit(h.val.e)) {
+                nat const & n = lit_value(h.val.e).get_nat();
+                rule = n.is_zero() ? 0 : 1;
+                if (rule) fields.push_back({-1, mk_lit(lean::literal(n - nat(1))), -1});
+            } else if (r.nat && h.kind == Kind::Prim && h.info->op == Succ) {
+                rule = 1;
+                fields.push_back(inner[0]);
+            } else if (r.nat && h.kind == Kind::Prim && h.info->op == Add && inner[0].bind < 0 &&
+                       is_nat_lit(inner[0].e) && lit_value(inner[0].e).get_nat() == nat(1)) {
+                rule = 1;
+                fields.push_back(inner[1]);
+            }
+            if (rule < 0 || static_cast<size_t>(rule) >= r.rules.size() || r.rules[rule].fields != fields.size() ||
+                uses_recursion(r, fixed.data() + r.params + r.motives) || !inlines) return {Kind::Case, v, &info};
+            --inlines;
+            args.resize(args.size() - info.arity);
+            v = apply_rule(*this, r, rule, fixed, fields);
+            continue;
+        }
+        case expr_kind::Proj: {
+            unsigned index;
+            if (!to_proj_idx(proj_idx(e), index)) throw Unsupported();
+            v = {-1, e, v.env};
+            std::vector<Val> inner;
+            Head h = expose(b, sub(proj_expr(e)), inner, Mode::Peek);
+            if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
+                v = inner[inner.size() - 1 - h.info->params - index];
+                continue;
+            }
+            return {Kind::Proj, v};
+        }
+        }
+        lean_unreachable();
+    }
+}
+
+void Compiler::tail(Block & b, Val const & v, std::vector<Val> args) {
+    size_t from = b.suspensions.size();
+    bool whole = args.empty() && v.bind < 0 && v.env < 0 && is_app(v.e);
+    Head h = expose(b, v, args, Mode::Tail);
+    // Closed computations are shared by all executions of this block.
+    if (whole && h.kind != Kind::Literal && h.kind != Kind::Ctor &&
+        h.kind != Kind::Lambda) {
+        b.emit(Tail);
+        b.emit(global_word(m.global(v.e)));
+        b.emit(0);
+    } else tail_head(b, h, args);
+    close_suspensions(b, from);
+}
+
+void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
+    auto arg = [&](size_t i) -> Val const & { return args[args.size() - 1 - i]; };
+    auto ret = [&](Operand const & o) {
+        if (o.evaluated || (o.cls == Operand::Const && ((o.word & 1) || (o.word & 7) == 6))) { b.emit(Ret); b.operand(o); }
+        else { b.emit(Tail); b.operand(o); b.emit(0); }
+    };
+    auto call = [&](Operand const & f, std::vector<bool> const * erase) {
+        std::vector<Operand> ops;
+        for (size_t i = 0; i < args.size(); ++i)
+            ops.push_back(erase && i < erase->size() && (*erase)[i] ? Operand() : atom(b, arg(i)));
+        // Calls consult earlier results. The machine treats tail calls
+        // separately, since recording their results needs stack space.
+        if (!ops.empty() && m.sites < 4096) {
+            bool last = !b.nested && !(b.parent && !b.function);
+            b.emit(Share);
+            b.emit(m.sites++ | (last ? 1ULL << 32 : 0));
+        } else b.emit(Tail);
+        b.operand(f);
+        b.emit(ops.size());
+        for (auto const & o : ops) b.operand(o);
+    };
+    spend();
+    if (args.size() > 200) throw Unsupported();
+    switch (h.kind) {
+    case Kind::Variable: {
+        Operand f = fetch(b, h.val.bind);
+        if (args.empty()) return ret(f);
+        return call(f, nullptr);
+    }
+    case Kind::Literal: case Kind::Lambda:
+        if (!args.empty()) throw Unsupported();
+        return ret(atom(b, h.val));
+    case Kind::Ctor: {
+        if (args.size() != h.info->arity) throw Unsupported();
+        if (h.info->fields == 0) {
+            unsigned g = m.global(const_name(h.val.e));
+            return ret({Operand::Const, true, global_word(h.info->arity ? g + 1 : g)});
+        }
+        std::vector<Operand> ops;
+        for (unsigned i = h.info->params; i < h.info->arity; ++i)
+            ops.push_back(i < h.info->erase.size() && h.info->erase[i] ? Operand() : atom(b, arg(i)));
+        unsigned dst = b.next;
+        b.emit(Make); b.target(dst); b.emit(Data | (static_cast<Word>(h.info->index) << 4)); b.emit(ops.size());
+        for (auto const & o : ops) b.operand(o);
+        b.fresh();
+        return ret(local_operand(dst, true));
+    }
+    case Kind::Global:
+        return call({Operand::Const, false, global_word(m.global(const_name(h.val.e)))}, &h.info->erase);
+    case Kind::Prim:
+        return ret(prim(b, h.info->op, arg(0), h.info->op == Succ ? junk() : arg(1)));
+    case Kind::Case: {
+        Recursor const & r = *h.info->rec;
+        std::vector<Val> extra;
+        for (size_t i = r.major + 1; i < args.size(); ++i) extra.push_back(arg(i));
+        std::vector<Val> rest(extra.rbegin(), extra.rend());
+        if (r.k) {
+            if (!r.equality) { b.emit(Stuck); return; }
+            // The cast computes only if both sides evaluate to the same atom.
+            // Then the major premise has the type of Eq.refl by conversion.
+            Operand x = strict(b, arg(1)), y = strict(b, arg(r.major - 1));
+            b.emit(Same); b.operand(x); b.operand(y);
+            return tail(b, arg(3), rest);
+        }
+        auto fixed = fixed_arguments(r, args);
+        Val const * minors = fixed.data() + r.params + r.motives;
+        if (!uses_recursion(r, minors))
+            return branch(b, r, [&](unsigned j, std::vector<Val> const & fields) { return apply_rule(*this, r, j, fixed, fields); },
+                          arg(r.major), extra);
+        for (size_t i = r.params + r.motives; i < fixed.size(); ++i) fixed[i] = delay(b, fixed[i], false);
+        std::vector<Val> key(fixed.begin() + r.params + r.motives, fixed.end());
+        int self;
+        Val f = match_loop(b, const_name(h.val.e), key, self) ? variable(self) : loop(b, const_name(h.val.e), r, fixed);
+        rest.push_back(arg(r.major));
+        args = rest;
+        return tail_head(b, {Kind::Variable, f}, args);
+    }
+    case Kind::Lift: {
+        Operand q = strict(b, arg(5));
+        unsigned dst = b.next;
+        b.emit(Field); b.target(dst); b.operand(q); b.emit(0);
+        b.fresh();
+        std::vector<Val> rest(args.begin(), args.end() - 6);
+        rest.push_back(variable(runtime(b, local_operand(dst, false))));
+        return tail(b, arg(3), rest);
+    }
+    case Kind::Proj: {
+        unsigned index;
+        if (!to_proj_idx(proj_idx(h.val.e), index)) throw Unsupported();
+        Val whole = closure(proj_expr(h.val.e), h.val.env);
+        std::vector<Val> inner;
+        Head t = expose(b, whole, inner, Mode::Peek);
+        if (t.kind == Kind::Case) if (auto f = split(b, t, inner, proj_sname(h.val.e), index)) {
+            args.push_back(inner[inner.size() - 1 - t.info->rec->major]);
+            return tail_head(b, {Kind::Variable, *f}, args);
+        }
+        Operand s = strict(b, whole);
+        unsigned dst = b.next;
+        b.emit(Field); b.target(dst); b.operand(s); b.emit(index);
+        b.fresh();
+        return tail_head(b, {Kind::Variable, variable(runtime(b, local_operand(dst, false)))}, args);
+    }
+    case Kind::Junk: b.emit(Stuck); return;
+    }
+}
+
+void Compiler::branch(Block & b, Recursor const & r, Rule const & rule_value, Val const & major, std::vector<Val> const & extra) {
+    Operand s = strict(b, major);
+    unsigned dst = b.next;
+    std::vector<size_t> targets;
+    b.emit(r.nat ? NatCase : Switch);
+    b.operand(s);
+    b.target(dst);
+    if (!r.nat) b.emit(r.rules.size());
+    for (auto const & rule : r.rules) {
+        targets.push_back(b.code.size());
+        b.label(0);
+        if (!r.nat) b.emit(rule.fields);
+    }
+    std::vector<Val> rest(extra.rbegin(), extra.rend());
+    for (size_t j = 0; j < r.rules.size(); ++j) {
+        b.code[targets[j]] = b.code.size();
+        auto mark = b.mark();
+        std::vector<Val> fields;
+        for (unsigned i = 0; i < r.rules[j].fields; ++i)
+            fields.push_back(variable(runtime(b, local_operand(b.fresh(), r.nat))));
+        tail(b, rule_value(j, fields), rest);
+        b.reset(mark);
+    }
+}
+
+// A recursive result of a surrounding loop that still waits for arguments.
+bool Compiler::partial(Block & b, Val const & v, int & self) {
+    if (v.bind >= 0 || v.env < 0 || loops.empty() || !is_app(v.e)) return false;
+    expr const & f = get_app_fn(v.e);
+    if (!is_constant(f)) return false;
+    Constant_ const & info = m.constant(const_name(f));
+    if (info.op != None || info.kind != Constant_::Rec || info.rec->k || get_app_num_args(v.e) != info.arity) return false;
+    std::vector<Val> args;
+    for (expr const * p = &v.e; is_app(*p); p = &app_fn(*p)) args.push_back(closure(app_arg(*p), v.env));
+    auto fixed = fixed_arguments(*info.rec, args);
+    std::vector<Val> key(fixed.begin() + info.rec->params + info.rec->motives, fixed.end());
+    return match_loop(b, const_name(f), key, self) && bindings[self].owner->arity > 1;
+}
+
+// A recursive function over the major premise. Directly nested lambdas of all
+// step functions become extra parameters, so accumulators need no closures.
+Val Compiler::loop(Block & b, name const & n, Recursor const & r, std::vector<Val> const & fixed) {
+    std::vector<Val> minors(fixed.begin() + r.params + r.motives, fixed.end());
+    unsigned extra = 8;
+    for (auto const & rule : r.rules) {
+        Val const & minor = minors[rule.minor];
+        unsigned skip = rule.fields + rule.recursive;
+        unsigned depth = minor.bind >= 0 ? 0 : lambda_depth(minor.e);
+        extra = std::min(extra, depth > skip ? depth - skip : 0);
+    }
+    Block c(&b, true, 1 + extra);
+    int self = runtime(c, {Operand::Self, true, 0}, true);
+    loops.push_back({n, minors, &c, self});
+    Val major = variable(runtime(c, {Operand::Arg, false, 0}, true));
+    std::vector<Val> more;
+    for (unsigned i = 0; i < extra; ++i) more.push_back(variable(runtime(c, {Operand::Arg, false, 1 + i}, true)));
+    branch(c, r, [&](unsigned j, std::vector<Val> const & fields) { return apply_rule(*this, r, j, fixed, fields); }, major, more);
+    close_suspensions(c, 0);
+    loops.pop_back();
+    return variable(runtime(b, close(b, c)));
+}
+
+Val Compiler::structure(Block & b, expr const & ctor, unsigned params, std::vector<Val> const & fields) {
+    expr e = ctor;
+    for (unsigned i = 0; i < params; ++i) e = mk_app(e, mk_Prop());
+    int env = -1;
+    bool weak = false;
+    for (size_t i = 0; i < fields.size(); ++i) {
+        e = mk_app(e, mk_bvar(nat(static_cast<unsigned>(fields.size() - 1 - i))));
+        env = extend(env, fields[i]);
+        weak = weak || fragile(fields[i]);
+    }
+    bindings.push_back({&b, true, false, {-1, e, env}, true, weak});
+    return variable(bindings.size() - 1);
+}
+
+std::optional<Val> Compiler::constructor(Block & b, Val v) {
+    expr const & f = get_app_fn(v.e);
+    if (!is_app(v.e) || !is_constant(f)) return {};
+    Constant_ const & info = m.constant(const_name(f));
+    if (info.op != None || info.kind != Constant_::Ctor || !info.fields || get_app_num_args(v.e) != info.arity) return {};
+    std::vector<Val> fields(info.fields);
+    expr const * p = &v.e;
+    for (unsigned i = info.fields; i-- > 0; p = &app_fn(*p)) {
+        fields[i] = info.params + i < info.erase.size() && info.erase[info.params + i] ? junk() : delay(b, closure(app_arg(*p), v.env), false);
+    }
+    return structure(b, f, info.params, fields);
+}
+
+// Lean compiles structural recursion to a recursor whose step functions return
+// a pair of the value and the table of earlier values. If one projection of
+// such a loop only needs that same projection of the recursive results, loop
+// over it alone. Everything else is poisoned. Touching it abandons the attempt.
+std::optional<Val> Compiler::split(Block & b, Head const & h, std::vector<Val> const & args, name const & s, unsigned index) {
+    Recursor const & r = *h.info->rec;
+    if (r.k || args.size() != h.info->arity || failures >= 6) return {};
+    auto info = m.env.find(s);
+    if (!info || !info->is_inductive() || length(info->to_inductive_val().get_cnstrs()) != 1) return {};
+    Constant_ const & ctor = m.constant(head(info->to_inductive_val().get_cnstrs()));
+    if (ctor.kind != Constant_::Ctor || index >= ctor.fields) return {};
+    expr maker = mk_constant(head(info->to_inductive_val().get_cnstrs()));
+    auto fixed = fixed_arguments(r, args);
+    if (!uses_recursion(r, fixed.data() + r.params + r.motives)) return {};
+    // Position of the field behind each recursive result.
+    std::vector<std::vector<unsigned>> sources(r.rules.size());
+    for (size_t j = 0; j < r.rules.size(); ++j) {
+        expr const * body = &r.rules[j].rhs;
+        while (is_lambda(*body)) body = &binding_body(*body);
+        for (unsigned k = r.rules[j].recursive; k-- > 0; body = &app_fn(*body)) {
+            expr const & a = app_arg(*body);
+            // Only the same recursor, not one of a mutual or nested family.
+            if (!is_app(a) || !is_bvar(app_arg(a)) || !is_constant(get_app_fn(a), const_name(h.val.e))) return {};
+            size_t i = bvar_idx(app_arg(a)).get_small_value();
+            if (i >= r.rules[j].fields) return {};
+            sources[j].insert(sources[j].begin(), r.rules[j].fields - 1 - i);
+        }
+    }
+    for (size_t i = r.params + r.motives; i < fixed.size(); ++i) fixed[i] = delay(b, fixed[i], false);
+    // The projection of step function j at the given fields.
+    auto step = [&](Block & c, int self, unsigned extra, unsigned j, std::vector<Val> const & fields) {
+        auto const & rule = r.rules[j];
+        std::vector<Val> values = fields;
+        for (unsigned source : sources[j]) {
+            // The recursive call is shared unless it still waits for arguments.
+            Val call{-1, mk_app(mk_bvar(nat(1)), mk_bvar(nat(0))), extend(extend(-1, variable(self)), fields[source])};
+            if (!extra) { bindings.push_back({&c, true, false, call}); call = variable(bindings.size() - 1); }
+            std::vector<Val> parts;
+            for (unsigned i = 0; i < ctor.fields; ++i) {
+                if (i == index) { parts.push_back(call); continue; }
+                bindings.push_back({&c, false, false, junk(), false, true, true});
+                parts.push_back(variable(bindings.size() - 1));
+            }
+            values.push_back(structure(c, maker, ctor.params, parts));
+        }
+        int env = extend(-1, fixed[r.params + r.motives + rule.minor]);
+        expr e = mk_bvar(nat(static_cast<unsigned>(values.size())));
+        for (size_t i = 0; i < values.size(); ++i) {
+            env = extend(env, values[i]);
+            e = mk_app(e, mk_bvar(nat(static_cast<unsigned>(values.size() - 1 - i))));
+        }
+        return Val{-1, mk_proj(s, nat(index), e), env};
+    };
+    size_t depth = loops.size();
+    try {
+        unsigned extra = 8;
+        for (unsigned j = 0; j < r.rules.size(); ++j) {
+            Block c(&b, true, 1);
+            std::vector<Val> fields, rest;
+            for (unsigned i = 0; i < r.rules[j].fields; ++i) fields.push_back(variable(runtime(c, local_operand(c.fresh(), false))));
+            int self = runtime(c, {Operand::Self, true, 0}, true);
+            Head t = expose(c, step(c, self, 1, j, fields), rest, Mode::Lazy);
+            extra = std::min(extra, t.kind == Kind::Lambda ? lambda_depth(t.val.e) : 0);
+        }
+        Block c(&b, true, 1 + extra);
+        int self = runtime(c, {Operand::Self, true, 0}, true);
+        Val major = variable(runtime(c, {Operand::Arg, false, 0}, true));
+        std::vector<Val> more;
+        for (unsigned i = 0; i < extra; ++i) more.push_back(variable(runtime(c, {Operand::Arg, false, 1 + i}, true)));
+        branch(c, r, [&](unsigned j, std::vector<Val> const & fields) { return step(c, self, extra, j, fields); }, major, more);
+        close_suspensions(c, 0);
+        return variable(runtime(b, close(b, c)));
+    } catch (Unsplittable &) {
+        ++failures;
+        loops.erase(loops.begin() + depth, loops.end());
+        return {};
+    }
+}
+
+Operand Compiler::force(Block & b, Operand const & o) {
+    unsigned dst = b.next;
+    b.emit(Force);
+    b.target(dst);
+    b.operand(o);
+    b.suspensions.push_back({b.code.size(), b.code.size() + 1, 0, dst});
+    b.emit(0);
+    b.fresh();
+    return local_operand(dst, true);
+}
+
+Operand Compiler::strict(Block & b, Val const & v) {
+    spend();
+    if (v.bind >= 0) {
+        int id = v.bind;
+        if (!has_operand(b, id)) {
+            Binding x = bindings[id];
+            if (x.delayed && (x.owner == &b || (x.once && single_entry(&b, x.owner)))) {
+                Operand r = strict(b, x.value);
+                b.set(id, r);
+                return r;
+            }
+        }
+        Operand o = fetch(b, id);
+        if (o.evaluated) return o;
+        Operand r = force(b, o);
+        b.set(id, r);
+        return r;
+    }
+    std::vector<Val> args;
+    Head h = expose(b, v, args, Mode::Strict);
+    if (h.kind == Kind::Literal || h.kind == Kind::Lambda) {
+        Operand o = atom(b, h.val);
+        if (o.evaluated || o.cls != Operand::Const) return o;
+        return h.kind == Kind::Literal && o.word != erased ? Operand{Operand::Const, true, o.word} : force(b, o);
+    }
+    if (h.kind == Kind::Ctor && h.info->fields == 0 && args.size() == h.info->arity) {
+        unsigned g = m.global(const_name(h.val.e));
+        return {Operand::Const, true, global_word(h.info->arity ? g + 1 : g)};
+    }
+    if (h.kind == Kind::Variable && args.empty()) return strict(b, h.val);
+    if (v.env < 0 && (is_app(v.e) || is_constant(v.e) || is_proj(v.e) || is_let(v.e)))
+        return force(b, {Operand::Const, false, global_word(m.global(v.e))});
+    if (h.kind == Kind::Prim)
+        return prim(b, h.info->op, args.back(), h.info->op == Succ ? junk() : args[0]);
+    unsigned dst = b.next;
+    size_t index = b.suspensions.size();
+    b.emit(Push);
+    b.suspensions.push_back({b.code.size(), 0, 0, dst});
+    b.emit(0);
+    auto mark = b.mark();
+    ++b.nested;
+    tail_head(b, h, args);
+    --b.nested;
+    close_suspensions(b, index + 1);
+    b.reset(mark);
+    b.suspensions[index].resume = b.code.size();
+    b.fresh();
+    return local_operand(dst, true);
+}
+
+Operand Compiler::prim(Block & b, int op, Val const & x, Val const & y) {
+    if (op == Succ) {
+        Operand a = strict(b, x);
+        unsigned dst = b.next;
+        b.emit(Op); b.target(dst); b.emit(Add); b.operand(a); b.emit(immediate(1));
+        b.fresh();
+        return local_operand(dst, true);
+    }
+    if (op == Land) {
+        // Read a few bits of a large number without building the shifted value.
+        for (int side = 0; side < 2; ++side) {
+            std::vector<Val> inner;
+            Head h = expose(b, side ? y : x, inner, Mode::Peek);
+            if (h.kind != Kind::Prim || h.info->op != Shr) continue;
+            Operand a = strict(b, inner[1]), k = strict(b, inner[0]), mask = strict(b, side ? x : y);
+            unsigned dst = b.next;
+            b.emit(WindowOp); b.target(dst); b.operand(a); b.operand(k); b.operand(mask);
+            size_t next = b.code.size();
+            b.label(0);
+            b.emit(Op); b.target(dst); b.emit(Shr); b.operand(a); b.operand(k);
+            b.emit(Op); b.target(dst); b.emit(Land); b.operand(local_operand(dst, true)); b.operand(mask);
+            b.code[next] = b.code.size();
+            b.fresh();
+            return local_operand(dst, true);
+        }
+    }
+    Operand a, c;
+    if (op == Mod && g_nat_max_size >= LEAN_NAT_MAX_SIZE_DEFAULT) {
+        unsigned budget = 32;
+        c = strict(b, y);
+        a = residue(b, x, c, budget);
+    } else {
+        a = strict(b, x);
+        c = strict(b, y);
+    }
+    unsigned dst = b.next;
+    if (op == Beq || op == Ble) {
+        b.emit(Compare); b.target(dst); b.emit(op); b.operand(a); b.operand(c);
+        b.emit(global_word(m.global(name{"Bool", "true"})));
+        b.emit(global_word(m.global(name{"Bool", "false"})));
+    } else {
+        b.emit(Op); b.target(dst); b.emit(op); b.operand(a); b.operand(c);
+    }
+    b.fresh();
+    return local_operand(dst, true);
+}
+
+// Some value congruent to v modulo m. Lean refuses numbers beyond a size limit.
+// The budget and the bound on exponents keep the exact values far below it.
+Operand Compiler::residue(Block & b, Val const & v, Operand const & m, unsigned & budget) {
+    std::vector<Val> args;
+    Head h = expose(b, v, args, Mode::Peek);
+    if (h.kind != Kind::Prim || (h.info->op != Mul && h.info->op != Pow && h.info->op != Add) || budget == 0) return strict(b, v);
+    --budget;
+    int op = h.info->op;
+    Operand x = residue(b, args[1], m, budget), y = op == Pow ? strict(b, args[0]) : residue(b, args[0], m, budget);
+    unsigned dst = b.next;
+    size_t next = 0;
+    if (op != Add) {
+        b.emit(ResidueOp); b.target(dst); b.emit(op); b.operand(x); b.operand(y); b.operand(m);
+        next = b.code.size();
+        b.label(0);
+    }
+    b.emit(Op); b.target(dst); b.emit(op); b.operand(x); b.operand(y);
+    if (op != Add) b.code[next] = b.code.size();
+    b.fresh();
+    return local_operand(dst, true);
+}
+
+bool Compiler::cheap(Block & b, Val const & v, unsigned depth) {
+    if (depth > 4) return false;
+    if (v.bind >= 0) {
+        if (has_operand(b, v.bind)) return true;
+        Binding x = bindings[v.bind];
+        return x.delayed && cheap(b, x.value, depth + 1);
+    }
+    if (v.env < 0) return true;
+    std::vector<Val> args;
+    Head h = expose(b, v, args, Mode::Peek);
+    if (h.kind == Kind::Literal) return true;
+    if (h.kind == Kind::Variable && args.empty()) return cheap(b, h.val, depth + 1);
+    if (h.kind != Kind::Prim || h.info->op == Beq || h.info->op == Ble || h.info->op == Pow || h.info->op == Gcd) return false;
+    for (auto const & a : args) if (!cheap(b, a, depth + 1)) return false;
+    return true;
+}
+
+// An operand for a value that may never be needed.
+Operand Compiler::atom(Block & b, Val const & v) {
+    spend();
+    if (v.bind >= 0) return fetch(b, v.bind);
+    expr const & e = v.e;
+    if (is_sort(e) || is_pi(e)) return Operand();
+    if (is_lit(e)) { Word w = m.literal(e); return {Operand::Const, w != erased, w}; }
+    std::vector<Val> args;
+    if (v.env < 0) {
+        if (!is_lambda(e)) {
+            Head h = expose(b, v, args, Mode::Peek);
+            if (h.kind == Kind::Literal) return atom(b, h.val);
+            if (h.kind == Kind::Ctor && h.info->fields == 0 && args.size() == h.info->arity) {
+                unsigned g = m.global(const_name(h.val.e));
+                return {Operand::Const, true, global_word(h.info->arity ? g + 1 : g)};
+            }
+        }
+        return {Operand::Const, false, global_word(m.global(e))};
+    }
+    int self;
+    if (partial(b, v, self)) {
+        Operand f = fetch(b, self), n = atom(b, closure(app_arg(e), v.env));
+        if (f.evaluated) {
+            unsigned dst = b.next;
+            b.emit(Make); b.target(dst); b.emit(Partial); b.emit(2); b.operand(f); b.operand(n);
+            b.fresh();
+            return local_operand(dst, true);
+        }
+    }
+    Head h = expose(b, v, args, Mode::Lazy);
+    if (h.kind == Kind::Variable && args.empty()) return fetch(b, h.val.bind);
+    if (h.kind == Kind::Literal && args.empty()) return atom(b, h.val);
+    if (h.kind == Kind::Junk) return Operand();
+    if (h.kind == Kind::Global && args.empty()) return {Operand::Const, false, global_word(m.global(const_name(h.val.e)))};
+    if (h.kind == Kind::Lambda) {
+        unsigned n = lambda_depth(h.val.e);
+        Block c(&b, true, n);
+        expr const * body = &h.val.e;
+        int env = h.val.env;
+        for (unsigned i = 0; i < n; ++i) {
+            env = extend(env, variable(runtime(c, {Operand::Arg, false, i}, true)));
+            body = &binding_body(*body);
+        }
+        tail(c, closure(*body, env), {});
+        return close(b, c);
+    }
+    if (h.kind == Kind::Ctor && args.size() == h.info->arity) {
+        if (h.info->fields == 0) {
+            unsigned g = m.global(const_name(h.val.e));
+            return {Operand::Const, true, global_word(h.info->arity ? g + 1 : g)};
+        }
+        std::vector<Operand> ops;
+        for (unsigned i = h.info->params; i < h.info->arity; ++i)
+            ops.push_back(i < h.info->erase.size() && h.info->erase[i] ? Operand() : atom(b, args[args.size() - 1 - i]));
+        unsigned dst = b.next;
+        b.emit(Make); b.target(dst); b.emit(Data | (static_cast<Word>(h.info->index) << 4)); b.emit(ops.size());
+        for (auto const & o : ops) b.operand(o);
+        b.fresh();
+        return local_operand(dst, true);
+    }
+    if (h.kind == Kind::Prim && h.info->op != Beq && h.info->op != Ble && h.info->op != Pow && h.info->op != Gcd) {
+        bool easy = true;
+        for (auto const & a : args) easy = easy && cheap(b, a, 0);
+        if (easy) {
+            int op = h.info->op;
+            Operand x = atom(b, args.back());
+            Operand y = op == Succ ? Operand{Operand::Const, true, immediate(1)} : atom(b, args[0]);
+            if (op == Succ) op = Add;
+            unsigned dst = b.next;
+            Word f = op == Add ? global_word(m.global(name{"Nat", "add"})) : global_word(m.global(const_name(h.val.e)));
+            b.emit(Lazy); b.target(dst); b.emit(op); b.operand(x); b.operand(y); b.emit(f);
+            b.fresh();
+            return local_operand(dst, false);
+        }
+    }
+    Block c(&b, false, 0);
+    tail(c, v, {});
+    return close(b, c);
+}
+
+Operand Compiler::close(Block & b, Block & child) {
+    Word address = finish(child);
+    if (child.captured.empty()) {
+        unsigned g = child.function ? m.add_global(Function, address, child.arity, 0, expr(), false)
+                                    : m.add_global(Constant, address, 0, address, expr(), false);
+        return {Operand::Const, child.function, global_word(g)};
+    }
+    unsigned dst = b.next;
+    b.emit(Close);
+    b.target(dst);
+    b.emit(child.function ? Closure : Thunk);
+    b.emit(address);
+    b.emit(child.captured.size());
+    for (auto const & o : child.captured) b.operand(o);
+    b.fresh();
+    return local_operand(dst, child.function);
+}
+
+// Assign registers, compute live sets and append the block to the program.
+Word Compiler::finish(Block & b) {
+    for (auto const & r : b.refs) if (r.cls == Operand::Self) b.self = true;
+    size_t captured = b.arity, self = captured + b.captured.size(), local = self + (b.self ? 1 : 0);
+    if (local + b.peak > 250) throw Unsupported();
+    auto number = [&](Block::Ref const & r) -> Word {
+        switch (r.cls) {
+        case Operand::Arg: return r.index;
+        case Operand::Captured: return captured + r.index;
+        case Operand::Self: return self;
+        case Operand::Local: return local + r.index;
+        case Operand::Const: break;
+        }
+        lean_unreachable();
+    };
+    Word start = m.code.size(), base = start + 3;
+    for (size_t at : b.labels) b.code[at] += base;
+    for (auto const & r : b.refs) b.code[r.pos] = r.tagged ? (number(r) << 3) | 4 : number(r);
+    std::vector<Word> descriptors;
+    for (auto const & s : b.suspensions) {
+        Word dst = local + s.dst;
+        bool live[256] = {};
+        auto it = std::lower_bound(b.refs.begin(), b.refs.end(), s.resume,
+            [](Block::Ref const & r, size_t p) { return r.pos < p; });
+        size_t count = 0;
+        for (; it != b.refs.end() && it->pos < s.end; ++it) {
+            Word r = number(*it);
+            if (it->use && r < dst && !live[r]) { live[r] = true; ++count; }
+        }
+        b.code[s.pos] = base + b.code.size() + descriptors.size();
+        descriptors.push_back(base + s.resume);
+        descriptors.push_back(dst);
+        descriptors.push_back(count);
+        for (Word r = 0; r < dst; ++r) if (live[r]) descriptors.push_back(r);
+    }
+    m.code.insert(m.code.end(), {static_cast<Word>(b.arity), static_cast<Word>(b.captured.size()), static_cast<Word>(b.self)});
+    m.code.insert(m.code.end(), b.code.begin(), b.code.end());
+    m.code.insert(m.code.end(), descriptors.begin(), descriptors.end());
+    return start;
+}
+
+Word Compiler::compile(expr const & e0, unsigned & arity) {
+    expr const & e = strip(e0);
+    arity = lambda_depth(e);
+    Block b(nullptr, arity > 0, arity);
+    expr const * body = &e;
+    int env = -1;
+    for (unsigned i = 0; i < arity; ++i) {
+        env = extend(env, variable(runtime(b, {Operand::Arg, false, i}, true)));
+        body = &binding_body(*body);
+    }
+    if (arity) tail(b, closure(*body, env), {});
+    else {
+        // A closed term must not be replaced by a reference to itself.
+        std::vector<Val> args;
+        Head h = expose(b, {-1, *body, -1}, args, Mode::Tail);
+        tail_head(b, h, args);
+        close_suspensions(b, 0);
+    }
+    return finish(b);
+}
+
+// Constants without a usable definition: primitives, recursors and Quot.lift.
+Word Compiler::wrapper(name const & n, Constant_ const & info, unsigned & arity) {
+    arity = info.op == Succ ? 1 : info.op != None ? 2 : info.arity;
+    if (arity == 0) throw Unsupported();
+    Block b(nullptr, true, arity);
+    std::vector<Val> args;
+    for (unsigned i = arity; i-- > 0;) args.push_back(variable(runtime(b, {Operand::Arg, false, i}, true)));
+    Kind kind = info.op != None ? Kind::Prim : info.kind == Constant_::Rec ? Kind::Case : info.kind == Constant_::Lift ? Kind::Lift : Kind::Junk;
+    tail_head(b, {kind, {-1, mk_constant(n), -1}, &info}, args);
+    close_suspensions(b, 0);
+    return finish(b);
+}

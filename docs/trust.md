@@ -1,68 +1,76 @@
 # What this prototype trusts
 
-Lean 4.33.1 decides which expressions qualify for primitive Nat reduction.
-The patch changes the binary operation callback after both operands have been
-normalized. In addition, two optional [recursive shortcuts](reduction.md)
-can supply a value directly to the weak-head normalization cache. The
-recognizers, compilers, bytecode interpreters and their bindings all become
-trusted in blood mode. In shadow mode the original reduction is authoritative.
+In `blood` mode a wrong answer from the machine can make Lean accept a false
+theorem. The compiler in `bridge/`, the machine in `kernel/`, the Blood
+compiler and runtime, and the patch all become part of the trusted code.
+Final verification belongs to **unmodified official Lean**, starting from the
+original source and trusted imports.
 
-The bridge passes integers and borrows instruction arrays for one call.
-Lean retains ownership of all expressions. A foreign thread registers with the Blood runtime on its
-first eligible call and leaves on thread exit. Inputs below 2³¹ imply a product
-below 2⁶². All nine operations fit in a Lean immediate on this host. The
-returned word is the answer plus one, so a legitimate zero cannot be mistaken
-for the runtime's zero failure sentinel.
+In `shadow` mode Lean's result is authoritative. Each machine result is compared
+with it, and a disagreement is reported and counted. The default mode
+`original` never starts the machine.
 
-If thread registration fails, the function declines, Blood reports a trap, or
-the result lies outside the encoding range, the bridge reruns the original
-operation. A wrong in-range answer is still possible. In shadow mode the
-original answer wins, even on disagreement. In blood mode such an error could
-allow a false theorem. The independent run with official Lean must start from
-trusted upstream imports and the original source.
+## Why results should agree
 
-Optimized evaluations consume heartbeats according to the number of
-instructions. The charge, recursion depth and cancellation timing can differ
-from Lean's normal reduction. Compilation or a check may itself exhaust the
-budget. These exceptions propagate. A successful comparison does not guarantee
-that tight resource limits produce identical outcomes.
+The machine computes the value of a closed term by the reduction rules of the
+kernel: beta, delta, zeta, projections, recursors, quotients and the primitive
+Nat operations. It adds no axioms and never looks inside a theorem or an opaque
+constant. The points that need care are listed here.
+
+- **Erasure.** Arguments whose type is a sort, a type former or a proposition
+  are replaced by a word that declines when evaluated. Proofs never decide a
+  result.
+- **Casts.** `Eq.rec` reduces only if its two sides are the same term or evaluate
+  to the same literal or nullary constructor. The proof itself is not inspected.
+  With equal sides it has the type of `Eq.refl`, so rule K applies.
+- **Unequal results.** Two different literals or constructors are never
+  convertible, so `is_def_eq` may answer no without further steps.
+- **Limits.** Primitive operations keep Lean's bounds on exponents, shift
+  counts and numeral size. Where Lean refuses, the machine declines.
+- **Reuse.** A recorded call is reused only for the same function and arguments,
+  compared structurally after the hash. Values die with the type checker state
+  that owns Lean's own caches.
+
+The machine can succeed on a term where official Lean runs out of heartbeats,
+memory or stack, and heartbeats are counted differently. Such a proof still
+fails the final check. `BLOODED_KERNEL=shadow` finds disagreements, not
+differences in resource use.
+
+## The language boundary
+
+Blood receives slices of integers and bounds-checks every access. It sees no
+Lean object. The bridge owns all buffers. A malformed program traps, and a trap,
+a failed registration of the thread or an unexpected result declines. Values are
+forgotten after a decline or an interruption, because suspensions may be half
+evaluated.
+
+A crash, memory corruption by the C++ bridge or a miscompilation is beyond this
+mechanism.
 
 ## Compact cache
 
 The optional [C++ cache](../bridge/cache.hpp) changes which intermediate
 expression pairs remain reachable during a call to `type_checker::check`.
-It is part of the trusted code whenever enabled, even in original or shadow
-mode. The first 512 entries of Lean's core normalization map stay in place.
-Further applications go to a lazily allocated table with 1,024 sets of two
-entries each. Other expression kinds still use Lean's map. The outer
-normalization cache, type inference and definitional equality tables are
-unchanged. The limit applies only to the additional table.
-
-Each hit requires Lean expression equality, as in the upstream map. Both
-key and result are owning Lean references. A miss still queries the original
-map before recomputing. The table belongs to the current check and thread.
-A scoped binding restores the previous table on return or exception. A
-different type checker bypasses it. The normal rules for cheap reduction
-still apply. Eviction may lead to repeated work under resource limits.
+It is trusted whenever enabled, in every mode. The first 512 entries of Lean's
+core normalization map stay in place. Further applications go to a table with
+1,024 sets of two entries. A hit requires expression equality. Eviction may lead
+to repeated work under resource limits.
 
 ## Regression coverage
 
-- Blood tests cover boundary arithmetic and declines.
-- The source tests cover all opcodes, large operand fallback, definitional
-  equality, rejection of a false equality and 216 seeded arithmetic examples.
-- A 4,096-element list exercises repeated reduction through `decide +kernel`.
-  With compact caching the tests require both reuse and eviction in each
-  patched mode on a valid claim and on its false counterpart. The expected
-  verdicts are also checked with the official executable.
-- Recursive tests cover chunk boundaries, intermediate overflow, a custom
-  addition instance, fixed-list reuse, distinct tables, unsupported branching,
-  24 seeded recurrences and deliberately false theorems.
-- A separate test executable links a deliberately faulty C substitute. It
-  returns 92 for 13 × 7. Shadow must report disagreement and reject the proof.
-  The second run simulates a trap with a nonzero answer and checks that the
-  original C++ rejection survives in blood mode. The same protocol exercises
-  erroneous fold and list results.
+- [scripts/test.py](../scripts/test.py) runs every file with official Lean and
+  all three modes, and requires the same exit code and messages. It checks from
+  the counters that the machine took the terms it should take.
+- `tests/conformance` was written from Lean's reduction rules without reference
+  to this implementation. It covers recursors, laziness, sharing, quotients,
+  casts, stuck terms, arithmetic boundaries and false statements that a typical
+  bug would accept.
+- [tests/fuzz.py](../tests/fuzz.py) generates well-typed programs from a seed.
+  Its own interpreter and official Lean must agree on every value first.
+- [scripts/fault-test.sh](../scripts/fault-test.sh) links a substitute that
+  calls every proposition true. Shadow mode must report it and reject the proof.
+  With an injected trap, blood mode must fall back and reject.
+- Unit tests in Blood cover arithmetic beyond one word, a hand-written program
+  and the collector.
 
-The test suite checks observable behavior. It provides no proof of soundness
-and does not exhaust the input space. A crash, memory corruption or nontermination
-inside the foreign runtime is beyond the fallback mechanism.
+Tests are not a proof of soundness.

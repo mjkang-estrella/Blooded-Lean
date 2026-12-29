@@ -1,15 +1,25 @@
 --- a/src/kernel/type_checker.cpp
 +++ b/src/kernel/type_checker.cpp
-@@ -22,6 +22,8 @@
+@@ -6,7 +6,9 @@
+ */
+ #include <utility>
+ #include <vector>
++#include <functional>
+ #include <limits>
++#include <sys/mman.h>
+ #include <climits>
+ #include <cstdlib>
+ #include "runtime/interrupt.h"
+@@ -22,6 +24,8 @@
  #include "kernel/for_each_fn.h"
  #include "kernel/quot.h"
  #include "kernel/inductive.h"
 +#include "cache.hpp"
-+#include "profile.hpp" // Blooded-Lean: optional Nat reducer
++#include "profile.hpp" // Blooded-Lean: optional evaluator for closed computations
  
  namespace lean {
  static name * g_kernel_fresh = nullptr;
-@@ -361,11 +363,6 @@
+@@ -361,11 +365,6 @@
      return infer_type_core(e, true);
  }
  
@@ -21,7 +31,7 @@
  expr type_checker::check_ignore_undefined_universes(expr const & e) {
      flet<names const *> updt(m_lparams, nullptr);
      return infer_type_core(e, false);
-@@ -391,6 +388,7 @@
+@@ -391,6 +390,7 @@
  /** \brief Apply normalizer extensions to \c e.
      If `cheap == true`, then we don't perform delta-reduction when reducing major premise. */
  optional<expr> type_checker::reduce_recursor(expr const & e, bool cheap_rec, bool cheap_proj) {
@@ -29,7 +39,7 @@
      if (env().is_quot_initialized()) {
          if (optional<expr> r = quot_reduce_rec(e, [&](expr const & e) { return whnf(e); })) {
              return r;
-@@ -466,6 +464,7 @@
+@@ -466,6 +466,7 @@
      If `cheap == true`, then we don't perform delta-reduction when reducing major premise of recursors and projections.
      We also do not cache results. */
  expr type_checker::whnf_core(expr const & e, bool cheap_rec, bool cheap_proj) {
@@ -37,7 +47,7 @@
      scope_rec_depth guard;
      check_system("type checker: whnf", /* do_check_interrupted */ true);
  
-@@ -488,9 +487,13 @@
+@@ -488,9 +489,13 @@
      }
  
      // check cache
@@ -54,7 +64,7 @@
  
      // do the actual work
      expr r;
-@@ -513,6 +516,7 @@
+@@ -513,6 +518,7 @@
          expr f0 = get_app_rev_args(e, args);
          expr f = whnf_core(f0, cheap_rec, cheap_proj);
          if (is_lambda(f)) {
@@ -62,7 +72,7 @@
              unsigned m = 1;
              unsigned num_args = args.size();
              while (is_lambda(binding_body(f)) && m < num_args) {
-@@ -524,6 +528,7 @@
+@@ -524,6 +530,7 @@
                            cheap_rec, cheap_proj);
          } else if (f == f0) {
              if (auto r = reduce_recursor(e, cheap_rec, cheap_proj)) {
@@ -70,7 +80,7 @@
                  if (m_diag) {
                      auto f = get_app_fn(e);
                      if (is_constant(f))
-@@ -545,7 +550,7 @@
+@@ -545,7 +552,7 @@
      }
  
      if (!cheap_rec && !cheap_proj) {
@@ -79,7 +89,7 @@
      }
      return r;
  }
-@@ -587,6 +592,7 @@
+@@ -587,6 +594,7 @@
  
  /* Unfold head(e) if it is a constant */
  optional<expr> type_checker::unfold_definition(expr const & e) {
@@ -87,20 +97,15 @@
      if (is_app(e)) {
          expr f0 = get_app_fn(e);
          if (auto f  = unfold_definition_core(f0)) {
-@@ -648,7 +654,12 @@
+@@ -648,6 +656,7 @@
      if (!is_nat_lit_ext(arg2)) return none_expr();
      nat v1 = get_nat_val(arg1);
      nat v2 = get_nat_val(arg2);
 +    blooded::Scope measure(blooded::arithmetic);
      nat r(f(v1.raw(), v2.raw()));
-+    if (blooded::trace && !v1.is_small() && app_fn(app_fn(e)) == *g_nat_shiftRight) {
-+        ++blooded::local.wide_shifts;
-+        blooded::local.shift_bytes += nat_size_in_bytes(r);
-+    }
      // `add`/`sub`/`mul` can accumulate large numerals in a recursor loop. Their
      // operands are already bounded, so computing `r` is cheap; reject once the
-     // result itself exceeds the size limit.
-@@ -662,6 +673,7 @@
+@@ -662,6 +671,7 @@
      if (!is_nat_lit_ext(arg1)) return none_expr();
      expr arg2 = whnf(app_arg(e));
      if (!is_nat_lit_ext(arg2)) return none_expr();
@@ -108,75 +113,28 @@
      nat base = get_nat_val(arg1);
      nat exp  = get_nat_val(arg2);
      size_t k = get_count_arg(env(), exp, "Nat.pow");
-@@ -699,7 +711,10 @@
+@@ -699,8 +709,13 @@
      return f(v1.raw(), v2.raw()) ? some_expr(mk_bool_true()) : some_expr(mk_bool_false());
  }
  
-+#include "packed.inc"
++#include "machine.inc"
 +
  optional<expr> type_checker::reduce_nat(expr const & e) {
 +    blooded::Scope measure(blooded::natural);
      unsigned nargs = get_app_num_args(e);
++    if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag && machine::arithmetic(e, nargs))
++        if (auto r = machine::evaluate(env(), m_st, e, [&] { return whnf(e); })) return r;
      if (nargs == 1) {
          expr const & f = app_fn(e);
-@@ -714,26 +729,58 @@
-     } else if (nargs == 2) {
-         expr const & f = app_fn(app_fn(e));
-         if (!is_constant(f)) return none_expr();
--        if (f == *g_nat_add) return reduce_bin_nat_op(nat_add, e, /* check_size */ true);
--        if (f == *g_nat_sub) return reduce_bin_nat_op(nat_sub, e, /* check_size */ true);
--        if (f == *g_nat_mul) return reduce_bin_nat_op(nat_mul, e, /* check_size */ true);
-+        if (f == *g_nat_add) return reduce_bin_nat_op(blooded::operation<0>(nat_add), e, /* check_size */ true);
-+        if (f == *g_nat_sub) return reduce_bin_nat_op(blooded::operation<1>(nat_sub), e, /* check_size */ true);
-+        if (f == *g_nat_mul) return reduce_bin_nat_op(blooded::operation<2>(nat_mul), e, /* check_size */ true);
-         if (f == *g_nat_pow) return reduce_pow(e);
-         if (f == *g_nat_gcd) return reduce_bin_nat_op(nat_gcd, e);
--        if (f == *g_nat_mod) return reduce_bin_nat_op(nat_mod, e);
--        if (f == *g_nat_div) return reduce_bin_nat_op(nat_div, e);
-+        if (f == *g_nat_mod) return reduce_bin_nat_op(blooded::operation<7>(nat_mod), e);
-+        if (f == *g_nat_div) return reduce_bin_nat_op(blooded::operation<6>(nat_div), e);
-         if (f == *g_nat_beq) return reduce_bin_nat_pred(nat_eq, e);
-         if (f == *g_nat_ble) return reduce_bin_nat_pred(nat_le, e);
--        if (f == *g_nat_land) return reduce_bin_nat_op(nat_land, e);
--        if (f == *g_nat_lor)  return reduce_bin_nat_op(nat_lor, e);
--        if (f == *g_nat_xor)  return reduce_bin_nat_op(nat_lxor, e);
-+        if (f == *g_nat_land) {
-+            optional<expr> r;
-+            if (blooded::mode != blooded::Mode::original) r = packed::run(*this, e);
-+            if (r && blooded::mode == blooded::Mode::blood) {
-+                blooded::count(packed::stats.delegated);
-+                return r;
-+            }
-+            auto trusted = reduce_bin_nat_op(blooded::operation<9>(nat_land), e);
-+            if (r) {
-+                blooded::count(packed::stats.compared);
-+                if (!trusted || *trusted != *r) {
-+                    blooded::count(blooded::stats.mismatches);
-+                    std::fprintf(stderr, "blooded mismatch in masked shift\n");
-+                }
-+            }
-+            return trusted;
-+        }
-+        if (f == *g_nat_lor)  return reduce_bin_nat_op(blooded::operation<10>(nat_lor), e);
-+        if (f == *g_nat_xor)  return reduce_bin_nat_op(blooded::operation<11>(nat_lxor), e);
-         if (f == *g_nat_shiftLeft) return reduce_shiftLeft(e);
--        if (f == *g_nat_shiftRight) return reduce_bin_nat_op(lean_nat_shiftr, e);
-+        if (f == *g_nat_shiftRight) return reduce_bin_nat_op(blooded::operation<13>(lean_nat_shiftr), e);
-     }
+         if (f == *g_nat_succ) {
+@@ -732,8 +747,17 @@
      return none_expr();
  }
  
-+#include "fold.inc"
-+#include "specialize.inc"
-+
 +expr type_checker::check(expr const & e, names const & lps) {
 +    blooded::CheckTimer timer;
 +    blooded::Window window{this};
 +    flet<blooded::Window *> activate(blooded::window, &window);
-+    packed::Tables tables{this};
-+    flet<packed::Tables *> bind_tables(packed::current, &tables);
-+    specialize::Cache cache{this};
-+    flet<specialize::Cache *> install(specialize::current, &cache);
 +    flet<names const *> updt(m_lparams, &lps);
 +    return infer_type_core(e, false);
 +}
@@ -187,7 +145,7 @@
      // Do not cache easy cases
      switch (e.kind()) {
      case expr_kind::BVar:  case expr_kind::Sort: case expr_kind::MVar: case expr_kind::Pi:
-@@ -752,12 +799,29 @@
+@@ -752,9 +776,14 @@
      }
  
      // check cache
@@ -203,39 +161,53 @@
 +        }
 +    }
  
-+    if (blooded::mode != blooded::Mode::original && !fold::active) {
-+        if (auto r = specialize::run(*this, e)) {
-+            m_st->m_whnf.insert(mk_pair(e, *r));
-+            return *r;
-+        }
-+    }
      expr t = e;
      while (true) {
-+        if (blooded::mode != blooded::Mode::original && !fold::active &&
-+            fold::candidate(t)) {
-+            auto r = fold::run(*this, t);
-+            m_st->m_whnf.insert(mk_pair(e, r));
-+            return r;
+@@ -1174,6 +1203,15 @@
+     lbool r = quick_is_def_eq(t, s);
+     if (r != l_undef) return r == l_true;
+ 
++    if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag) {
++        bool swap = machine::is_atom(t);
++        if ((swap || machine::is_atom(s)) && machine::is_computation(swap ? s : t)) {
++            expr const & e = swap ? s : t;
++            if (auto v = machine::evaluate(env(), m_st, e, [&] { return whnf(e); }))
++                return machine::same_atom(*v, swap ? t : s);
 +        }
-         expr t1 = whnf_core(t);
-         if (auto v = reduce_native(env(), t1)) {
-             m_st->m_whnf.insert(mk_pair(e, *v));
-@@ -1323,6 +1387,9 @@
++    }
++
+     // Very basic support for proofs by reflection. If `t` has no free variables and `s` is `Bool.true`,
+     // we fully reduce `t` and check whether result is `s`.
+     // This code path is taken in particular when using the `decide` tactic, which produces
+@@ -1292,8 +1330,10 @@
+ }
+ 
+ type_checker::~type_checker() {
+-    if (m_st_owner)
++    if (m_st_owner) {
++        machine::release(m_st);
+         delete m_st;
++    }
+ }
+ 
+ inline static expr * new_persistent_expr_const(name const & n) {
+@@ -1321,6 +1361,10 @@
+     mark_persistent(g_kernel_fresh->raw());
+     g_bool_true    = new name{"Bool", "true"};
      mark_persistent(g_bool_true->raw());
++    machine::bool_false = new name{"Bool", "false"};
++    mark_persistent(machine::bool_false->raw());
++    machine::of_nat = new name{"OfNat", "ofNat"};
++    mark_persistent(machine::of_nat->raw());
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
-+    fold::nat_type = new_persistent_expr_const("Nat");
-+    fold::rec = new expr(mk_constant(name{"Nat", "rec"}, levels{mk_level_one()}));
-+    mark_persistent(fold::rec->raw());
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
-     g_nat_succ     = new_persistent_expr_const({"Nat", "succ"});
-     g_nat_add      = new_persistent_expr_const({"Nat", "add"});
-@@ -1351,6 +1418,8 @@
+@@ -1348,6 +1392,8 @@
+ void finalize_type_checker() {
+     delete g_kernel_fresh;
+     delete g_bool_true;
++    delete machine::bool_false;
++    delete machine::of_nat;
      delete g_eager_reduce;
      delete g_dont_care;
      delete g_nat_succ;
-+    delete fold::rec;
-+    delete fold::nat_type;
-     delete g_nat_zero;
-     delete g_nat_add;
-     delete g_nat_sub;

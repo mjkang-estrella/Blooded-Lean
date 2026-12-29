@@ -1,0 +1,1307 @@
+namespace blooded
+
+// A lazy abstract machine for closed terms whose value is a Nat or a nullary
+// constructor. The bridge compiles Lean expressions to the instructions below
+// and owns every buffer. This file never sees a Lean object. All indexing is
+// bounds checked, so a malformed program traps and the reduction declines.
+//
+// Values are tagged words.
+//   ....1  immediate Nat below 2^63
+//   ..000  heap object, word index in the upper bits
+//   ..010  global, index into the four word entries of `glob`
+//   ..110  large Nat literal, offset of [length, limbs..] in `code`
+//   ..100  register operand, only inside instructions
+//
+// Heap objects start with kind | aux << 4 | payload size << 32.
+//   1 THUNK  code, captured..      6 BIG   limbs.., top limb nonzero
+//   2 AP     function, args..      7 IND   value, unused..
+//   3 FUN    code, captured..      8 BUSY  unused..
+//   4 PAP    function, args..      9 MOVED forwarding value, only during collection
+//   5 CON    fields.., aux = constructor index
+//  10 WIDE   offset, limb count: a Nat stored in `big`, where it never moves
+//
+// Globals: kind, a, b, c.
+//   0 not compiled yet             4 constructor, a = index, b = arity, c = parameters
+//   1 function, a = code, b arity  5 being evaluated
+//   2 constant, a = c = code       6 unsupported
+//   3 evaluated constant, a value  7 constructor without fields, a = index
+// A constant keeps its code in c, so the bridge can forget values after a decline.
+//
+// Stack frames end with their header word, kind | size << 4.
+//   1 ARGS  values.., size = count       3 SET  global index in the header
+//   2 UPD   heap value                   4 CONT live registers.., descriptor in the header
+//   5 MEMO  second key, key, hash, start time; bit 4 of the header marks a tail call, bits 8.. its site
+//
+// Lean's kernel caches the normal form of every closed term, and proofs rely
+// on it to share repeated calls. `memo` recovers this for function calls. It
+// starts with MEMO_SITES counters, completed misses | hits << 32, and continues
+// with entries [hash, key, value, site << 48 | cost << 1 | used] in sets of two. A key is an
+// object [function, arguments..]. Suspended arguments are copied into it,
+// because evaluation overwrites the original. The hash describes the structure
+// of the arguments, which changes while parts of them are evaluated. So a call
+// is recorded a second time under the identity of its evaluated arguments, with
+// bit 1 of the hash set. Collection moves objects and rehashes those entries.
+// A site that rarely hits stops using the table. Misses count on completion, so
+// the first descent of a deep recursion does not count against it. Short calls
+// without shared calls inside are not recorded, unless parts of their result are
+// still suspended.
+//
+// Code of a function or suspension starts with [arity, captured count, self flag].
+// Registers hold the arguments, the captured values and then the closure.
+
+// st: 0 mode (0 execute at pc, 1 enter value, 2 return value), 1 pc, 2 value,
+// 3 stack pointer, 4 heap pointer, 5 live registers, 6 time in instructions,
+// 7 requested global or large result, 10 arithmetic opcode, 11 words needed,
+// 12 time of the last shared call, 13 evicted entries,
+// 14 drop unused entries: 1 of sites that rarely hit, 2 of all sites.
+// Result: 0 decline, 1 finished, 2 step limit, 3 compile global st[7],
+// 4 collect garbage, 5 grow the stack, 6 large arithmetic.
+
+priv const NAT_LIMIT: u64 = 9223372036854775808
+priv const MEMO_SITES: u64 = 4096
+priv const MEMO_SHORT: u64 = 48
+priv const COST: u64 = 281474976710654
+
+priv fn operand(regs: [u64], x: u64) -> u64 {
+    if (x & 7) == 4 { regs[x >> 3] } else { x }
+}
+
+@inline
+priv fn size_of(header: u64) -> u64 { header >> 32 }
+
+// Limb count and position of a normal Nat. Position 0 stands for an immediate.
+@inline
+priv fn limbs(code: [u64], heap: [u64], v: u64) -> u64 {
+    if (v & 1) == 1 { return 1 }
+    if (v & 7) == 6 { return code[v >> 3] }
+    if (v & 7) == 0 {
+        if (heap[v >> 3] & 15) == 6 { return size_of(heap[v >> 3]) }
+        if (heap[v >> 3] & 15) == 10 { return heap[(v >> 3) + 2] }
+    }
+    0
+}
+
+@inline
+priv fn limb(code: [u64], heap: [u64], big: [u64], v: u64, i: u64) -> u64 {
+    if (v & 1) == 1 { return if i == 0 { v >> 1 } else { 0 } }
+    if (v & 7) == 6 {
+        if i >= code[v >> 3] { return 0 }
+        return code[(v >> 3) + 1 + i]
+    }
+    if (heap[v >> 3] & 15) == 10 {
+        if i >= heap[(v >> 3) + 2] { return 0 }
+        return big[heap[(v >> 3) + 1] + i]
+    }
+    if i >= size_of(heap[v >> 3]) { return 0 }
+    heap[(v >> 3) + 1 + i]
+}
+
+// -1, 0, 1 encoded as 0, 1, 2.
+priv fn compare(code: [u64], heap: [u64], big: [u64], x: u64, y: u64) -> u64 {
+    if (x & 1) == 1 && (y & 1) == 1 { return if x < y { 0 } else if x == y { 1 } else { 2 } }
+    let n = limbs(code, heap, x)
+    let m = limbs(code, heap, y)
+    if n != m { return if n < m { 0 } else { 2 } }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let a = limb(code, heap, big, x, i)
+        let b = limb(code, heap, big, y, i)
+        if a != b { return if a < b { 0 } else { 2 } }
+    }
+    1
+}
+
+// Finish a large result written at heap[at + 1 ..= at + n]. Returns the value
+// and leaves the new heap pointer to the caller via the object size.
+priv fn normalize(mut heap: [u64], at: u64, n: u64) -> u64 {
+    let k = n
+    while k > 0 && heap[at + k] == 0 { k -= 1 }
+    if k == 0 { return 1 }
+    if k == 1 && heap[at + 1] < NAT_LIMIT { return (heap[at + 1] << 1) | 1 }
+    heap[at] = 6 | (k << 32)
+    at << 3
+}
+
+// Words that a linear time operation can write, 0 if the bridge must do it.
+priv fn large_size(code: [u64], heap: [u64], op: u64, x: u64, y: u64) -> u64 {
+    let n = limbs(code, heap, x)
+    let m = limbs(code, heap, y)
+    if n == 0 || m == 0 { return 0 }
+    // GMP is faster for long operands.
+    if n + m > 48 { return 0 }
+    if op == 0 || op == 10 || op == 11 { return std.num.max(n, m) + 2 }
+    if op == 1 { return n + 1 }
+    if op == 2 { return if n * m <= 64 { n + m + 1 } else { 0 } }
+    if op == 6 || op == 7 { return if m == 1 && y != 1 { n + 1 } else { 0 } }
+    if op == 9 { return std.num.min(n, m) + 1 }
+    if op == 12 {
+        if (y & 1) == 0 || (y >> 7) > 48 { return 0 }
+        return n + (y >> 7) + 2
+    }
+    if op == 13 { return if (y & 1) == 0 || (y >> 7) >= n { 2 } else { n - (y >> 7) + 1 } }
+    0
+}
+
+// Arithmetic with at least one operand or the result outside the immediate
+// range. The caller has reserved large_size words at `at`.
+priv fn large(code: [u64], mut heap: [u64], big: [u64], op: u64, x: u64, y: u64, at: u64) -> u64 {
+    let n = limbs(code, heap, x)
+    let m = limbs(code, heap, y)
+    if op == 0 {
+        let k = std.num.max(n, m)
+        let carry: u64 = 0
+        for i in 0..k {
+            let (v, c) = std.u64.add_carry(limb(code, heap, big, x, i), limb(code, heap, big, y, i), carry)
+            heap[at + 1 + i] = v
+            carry = c
+        }
+        heap[at + 1 + k] = carry
+        return normalize(mut heap, at, k + 1)
+    }
+    if op == 1 {
+        if compare(code, heap, big, x, y) < 2 { return 1 }
+        let borrow: u64 = 0
+        for i in 0..n {
+            let a = limb(code, heap, big, x, i)
+            let b = limb(code, heap, big, y, i)
+            heap[at + 1 + i] = a.wrapping_sub(b).wrapping_sub(borrow)
+            borrow = if a < b || (a == b && borrow == 1) { 1 } else { 0 }
+        }
+        return normalize(mut heap, at, n)
+    }
+    if op == 2 {
+        for i in 0..(n + m) { heap[at + 1 + i] = 0 }
+        for i in 0..n {
+            let a = limb(code, heap, big, x, i)
+            let carry: u64 = 0
+            for j in 0..m {
+                let w = std.u64.mul_wide(a, limb(code, heap, big, y, j))
+                let (s, c) = std.u64.add_carry(w.lo, heap[at + 1 + i + j], 0)
+                let (t, d) = std.u64.add_carry(s, carry, 0)
+                heap[at + 1 + i + j] = t
+                carry = w.hi + c + d
+            }
+            heap[at + 1 + i + m] = carry
+        }
+        return normalize(mut heap, at, n + m)
+    }
+    if op == 6 || op == 7 {
+        let d = limb(code, heap, big, y, 0)
+        if d == 0 { return 0 }
+        let rem: u64 = 0
+        let i = n
+        while i > 0 {
+            i -= 1
+            let (q, r) = std.u64.div_rem_wide(std.u64.Wide { hi: rem, lo: limb(code, heap, big, x, i) }, d) catch { _ => return 0 }
+            if op == 6 { heap[at + 1 + i] = q }
+            rem = r
+        }
+        if op == 6 { return normalize(mut heap, at, n) }
+        heap[at + 1] = rem
+        return normalize(mut heap, at, 1)
+    }
+    if op == 9 {
+        let k = std.num.min(n, m)
+        for i in 0..k { heap[at + 1 + i] = limb(code, heap, big, x, i) & limb(code, heap, big, y, i) }
+        return normalize(mut heap, at, k)
+    }
+    if op == 10 || op == 11 {
+        let k = std.num.max(n, m)
+        for i in 0..k {
+            let a = limb(code, heap, big, x, i)
+            let b = limb(code, heap, big, y, i)
+            heap[at + 1 + i] = if op == 10 { a | b } else { a ^ b }
+        }
+        return normalize(mut heap, at, k)
+    }
+    if op == 12 {
+        if x == 1 { return 1 }
+        let words = y >> 7
+        let bits = (y >> 1) & 63
+        for i in 0..words { heap[at + 1 + i] = 0 }
+        let low: u64 = 0
+        for i in 0..n {
+            let a = limb(code, heap, big, x, i)
+            heap[at + 1 + words + i] = (a << bits) | low
+            low = if bits == 0 { 0 } else { a >> (64 - bits) }
+        }
+        heap[at + 1 + words + n] = low
+        return normalize(mut heap, at, words + n + 1)
+    }
+    if op == 13 {
+        if (y & 1) == 0 || (y >> 7) >= n { return 1 }
+        let words = y >> 7
+        let bits = (y >> 1) & 63
+        let k = n - words
+        for i in 0..k {
+            let a = limb(code, heap, big, x, words + i) >> bits
+            let b = if bits == 0 { 0 } else { limb(code, heap, big, x, words + i + 1) << (64 - bits) }
+            heap[at + 1 + i] = a | b
+        }
+        return normalize(mut heap, at, k)
+    }
+    0
+}
+
+// Tagged a^b, or 0 when it leaves the immediate range.
+priv fn power(a: u64, b: u64) -> u64 {
+    if b == 0 || a == 1 { return 3 }
+    if a == 0 { return 1 }
+    if b > 62 { return 0 }
+    let r: u64 = 1
+    for i in 0..b {
+        if std.u64.mul_hi(r, a) != 0 { return 0 }
+        r = r.wrapping_mul(a)
+        if r >= NAT_LIMIT { return 0 }
+    }
+    (r << 1) | 1
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while x != 0 {
+        let r = y % x
+        y = x
+        x = r
+    }
+    y
+}
+
+@inline
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    if (a | b) < 4294967296 { return (a * b) % m }
+    let w = std.u64.mul_wide(a, b)
+    let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: w.hi % m, lo: w.lo }, m) catch { _ => return 0 }
+    r
+}
+
+priv fn pow_mod(a: u64, b: u64, m: u64) -> u64 {
+    let r = 1 % m
+    let x = a % m
+    let k = b
+    while k > 0 {
+        if (k & 1) == 1 { r = mul_mod(r, x, m) }
+        k = k >> 1
+        if k > 0 { x = mul_mod(x, x, m) }
+    }
+    r
+}
+
+// Immediate results of binary operations, 0 when the general path is needed.
+// Comparisons are handled separately because they return a constructor.
+@inline
+priv fn quick(op: u64, x: u64, y: u64) -> u64 {
+    if (x & y & 1) == 0 { return 0 }
+    let a = x >> 1
+    let b = y >> 1
+    match op {
+        0 => { let s = a + b; if s < NAT_LIMIT { (s << 1) | 1 } else { 0 } }
+        1 => if a < b { 1 } else { ((a - b) << 1) | 1 },
+        2 => if (a | b) < 2147483648 || (std.u64.mul_hi(a, b) == 0 && a.wrapping_mul(b) < NAT_LIMIT) {
+            (a.wrapping_mul(b) << 1) | 1
+        } else { 0 },
+        3 => power(a, b),
+        6 => if b == 0 { 1 } else { ((a / b) << 1) | 1 },
+        8 => (gcd(a, b) << 1) | 1,
+        7 => if b == 0 { x } else { ((a % b) << 1) | 1 },
+        9 => (x & y) | 1,
+        10 => x | y,
+        11 => (x ^ y) | 1,
+        12 => if a == 0 { 1 } else if b < 63 && (a >> (63 - b)) == 0 { (a << (b + 1)) | 1 } else { 0 },
+        13 => if b > 63 { 1 } else { ((a >> b) << 1) | 1 },
+        _ => 0,
+    }
+}
+
+priv fn save(mut st: [u64], now: u64, mode: u64, pc: u64, v: u64, sp: u64, hp: u64, top: u64, status: u64) -> u64 {
+    st[0] = mode
+    st[1] = pc
+    // Between instructions the value register is dead. Never expose it to the collector.
+    st[2] = if mode == 1 || mode == 2 { v } else { 1 }
+    st[3] = sp
+    st[4] = hp
+    st[5] = top
+    st[6] = now
+    status
+}
+
+// Follow evaluated indirections. The result may still be a suspension.
+@inline
+priv fn settle(glob: [u64], heap: [u64], x: u64) -> u64 {
+    let v = x
+    loop {
+        if (v & 1) == 1 { return v }
+        let tag = v & 7
+        if tag == 0 {
+            if (heap[v >> 3] & 15) != 7 { return v }
+            v = heap[(v >> 3) + 1]
+        } else if tag == 2 {
+            if glob[(v >> 3) * 4] != 3 { return v }
+            v = glob[(v >> 3) * 4 + 1]
+        } else { return v }
+    }
+}
+
+// True for values in weak head normal form, given a settled word.
+@inline
+priv fn is_value(glob: [u64], heap: [u64], v: u64) -> bool {
+    if (v & 1) == 1 { return true }
+    let tag = v & 7
+    if tag == 0 {
+        let k = heap[v >> 3] & 15
+        return (k >= 3 && k <= 6) || k == 10
+    }
+    if tag == 2 {
+        let k = glob[(v >> 3) * 4]
+        return k == 1 || k == 4 || k == 7
+    }
+    tag == 6
+}
+
+@inline
+priv fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x).wrapping_mul(11400714819323198485)
+    y ^ (y >> 29)
+}
+
+// Hash of a settled value, up to `depth` levels of structure.
+priv fn digest(code: [u64], glob: [u64], heap: [u64], big: [u64], x: u64, depth: u64) -> u64 {
+    if (x & 1) == 1 || (x & 7) == 2 { return x }
+    let n = limbs(code, heap, x)
+    if n != 0 { return mix(mix(n, limb(code, heap, big, x, 0)), limb(code, heap, big, x, n - 1)) }
+    if (x & 7) != 0 { return 0 }
+    let p = x >> 3
+    let k = heap[p] & 15
+    if k == 8 || size_of(heap[p]) > 8 || depth == 0 { return k }
+    let h = heap[p]
+    for i in 1..=size_of(heap[p]) {
+        let y = heap[p + i]
+        if i > 1 || (k != 1 && k != 3) { y = digest(code, glob, heap, big, settle(glob, heap, y), depth - 1) }
+        h = mix(h, y)
+    }
+    h
+}
+
+// Sufficient condition for two values to be the same term. Returns the unused
+// part of the budget, 0 when the values differ or the budget runs out.
+priv fn equal(code: [u64], glob: [u64], heap: [u64], big: [u64], x0: u64, y0: u64, budget: u64) -> u64 {
+    if budget == 0 { return 0 }
+    let x = settle(glob, heap, x0)
+    let y = settle(glob, heap, y0)
+    if x == y { return budget }
+    if (x & 1) == 1 || (y & 1) == 1 { return 0 }
+    if limbs(code, heap, x) != 0 && limbs(code, heap, y) != 0 {
+        return if compare(code, heap, big, x, y) == 1 { budget } else { 0 }
+    }
+    if (x & 7) != 0 || (y & 7) != 0 { return 0 }
+    let p = x >> 3
+    let q = y >> 3
+    let k = heap[p] & 15
+    if heap[p] != heap[q] || k == 0 || k > 5 || size_of(heap[p]) > 8 { return 0 }
+    let left = budget - 1
+    let i = size_of(heap[p])
+    while i > 0 && left > 0 {
+        if i == 1 && (k == 1 || k == 3) {
+            if heap[p + 1] != heap[q + 1] { return 0 }
+        } else { left = equal(code, glob, heap, big, heap[p + i], heap[q + i], left) }
+        i -= 1
+    }
+    left
+}
+
+// Contribution of a settled word to an identity hash, 0 for suspensions.
+@inline
+priv fn identity(code: [u64], glob: [u64], heap: [u64], big: [u64], x: u64) -> u64 {
+    if (x & 7) == 0 {
+        let k = heap[x >> 3] & 15
+        if k == 1 || k == 2 || k == 8 { return 0 }
+        if k <= 5 { return x }
+    }
+    digest(code, glob, heap, big, x, 0) | 1
+}
+
+@inline
+priv fn structure_hash(h: u64) -> u64 { (((h ^ (h >> 32)) >> 2) << 2) | 1 }
+
+@inline
+priv fn identity_hash(h: u64) -> u64 { (h ^ (h >> 32)) | 3 }
+
+// Identity hash of a key object, 0 if an argument is still suspended or if
+// the structural hash is just as good.
+priv fn key_identity(code: [u64], glob: [u64], heap: [u64], big: [u64], key: u64) -> u64 {
+    let h: u64 = 19
+    let object = false
+    for i in 1..=size_of(heap[key]) {
+        let d = identity(code, glob, heap, big, settle(glob, heap, heap[key + i]))
+        if d == 0 { return 0 }
+        if (d & 1) == 0 { object = true }
+        h = mix(h, d)
+    }
+    if object { identity_hash(h) } else { 0 }
+}
+
+// Slot that holds this hash, or 0.
+@inline
+priv fn memo_find(memo: [u64], h: u64) -> u64 {
+    let at = memo_set(memo, h)
+    if memo[at] == h { return at }
+    if memo[at + 4] == h { at + 4 } else { 0 }
+}
+
+// First entry of the pair that may hold a hash.
+@inline
+priv fn memo_set(memo: [u64], h: u64) -> u64 {
+    MEMO_SITES + ((h >> 2) % ((memo.len() - MEMO_SITES) >> 3)) * 8
+}
+
+priv fn memo_store(mut memo: [u64], mut st: [u64], h: u64, key: u64, v: u64, site: u64, cost: u64) {
+    let at = memo_set(memo, h)
+    let other = at + 4
+    if memo[at] != h && memo[at] != 0 && (memo[other] == h || memo[other] == 0 || (memo[other + 3] & COST) < (memo[at + 3] & COST)) {
+        at = other
+        other = at - 4
+    }
+    if memo[at] != h && memo[at] != 0 {
+        st[13] += 1
+        // An entry that keeps surviving becomes easier to replace.
+        let w = memo[other + 3]
+        memo[other + 3] = (w - (w & COST)) | (((w & COST) >> 2) << 1)
+    }
+    memo[at] = h
+    memo[at + 1] = key
+    memo[at + 2] = v
+    memo[at + 3] = (site << 48) | (std.num.min(cost, COST >> 1) << 1)
+}
+
+// Words to copy for an argument that evaluation would overwrite.
+@inline
+priv fn snapshot_size(heap: [u64], x: u64) -> u64 {
+    if (x & 7) != 0 { return 0 }
+    let k = heap[x >> 3] & 15
+    if (k == 1 || k == 2) && size_of(heap[x >> 3]) <= 8 { size_of(heap[x >> 3]) + 1 } else { 0 }
+}
+
+// Instructions. Operands are values or register references.
+//  0 TAIL f n a..          enter f applied to n arguments
+//  1 PUSH desc             evaluate the following code, then continue at desc
+//  2 FORCE dst a desc      evaluate a variable
+//  3 MAKE dst header n a.. allocate a CON or AP object with n operands
+//  4 CLOSE dst kind code n a..  allocate a THUNK or FUN object
+//  5 OP dst op a b         arithmetic on evaluated operands
+//  6 SWITCH a dst n (code, fields)..   branch on a constructor, load fields at dst..
+//  7 NAT a dst zero succ   branch on a Nat, predecessor in dst
+//  8 RET a                 return an evaluated operand
+//  9 LAZY dst op a b f     arithmetic if both operands are immediates, otherwise AP f a b
+// 10 WINDOW dst a k m      (a >>> k) &&& m on evaluated operands
+// 11 FIELD dst a i         field of an evaluated constructor
+// 12 COMPARE dst op a b yes no   Nat.beq (4) and Nat.ble (5)
+// 13 SAME a b              continue only if two evaluated words are equal
+// 14 STUCK
+// 15 SHARE site f n a..   TAIL that first consults the table of earlier calls, tail call if site >= 2^32
+// 16 RESIDUE dst op a b m next   a value congruent to a * b or a ^ b modulo m,
+//    then jump. Without small operands go on to the exact operation that follows.
+// A descriptor is [next code, dst, live count, live registers..].
+@export("blooded_run")
+pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u64],
+                   mut regs: [u64], mut st: [u64], mut memo: [u64], big: [u64], fuel: u64) -> u64 {
+    if regs.len() < 512 || st.len() < 16 { return 0 }
+    let mode = st[0]
+    let pc = st[1]
+    let v = st[2]
+    let sp = st[3]
+    let hp = st[4]
+    let top = st[5]
+    let now = st[6]
+    let limit = now + fuel
+    let room = heap.len()
+    let space = stack.len()
+    if mode == 3 {
+        // The bridge computed the result of the OP instruction at pc.
+        v = st[7]
+        let dst = code[pc + 1]
+        if dst > top || dst >= 256 { return 0 }
+        regs[dst] = v
+        if dst == top { top += 1 }
+        pc += 5
+        mode = 0
+    }
+    loop {
+        if now >= limit { return save(mut st, now, mode, pc, v, sp, hp, top, 2) }
+        now += 1
+        if mode == 0 {
+            let op = code[pc]
+            match op {
+                0 => {
+                    let f = operand(regs, code[pc + 1])
+                    let n = code[pc + 2]
+                    if sp + n + 1 > space { return save(mut st, now, 0, pc, 0, sp, hp, top, 5) }
+                    if n > 0 {
+                        for i in 0..n { stack[sp + i] = operand(regs, code[pc + 3 + i]) }
+                        sp += n + 1
+                        stack[sp - 1] = 1 | (n << 4)
+                    }
+                    v = f
+                    top = 0
+                    mode = 1
+                }
+                1 => {
+                    let d = code[pc + 1]
+                    let n = code[d + 2]
+                    if sp + n + 1 > space { return save(mut st, now, 0, pc, 0, sp, hp, top, 5) }
+                    for i in 0..n { stack[sp + i] = regs[code[d + 3 + i]] }
+                    sp += n + 1
+                    stack[sp - 1] = 4 | (d << 4)
+                    pc += 2
+                }
+                2 => {
+                    let dst = code[pc + 1]
+                    if dst > top || dst >= 256 { return 0 }
+                    let x = settle(glob, heap, operand(regs, code[pc + 2]))
+                    if is_value(glob, heap, x) {
+                        regs[dst] = x
+                        if dst == top { top += 1 }
+                        pc += 4
+                    } else {
+                        let d = code[pc + 3]
+                        let n = code[d + 2]
+                        if sp + n + 1 > space { return save(mut st, now, 0, pc, 0, sp, hp, top, 5) }
+                        for i in 0..n { stack[sp + i] = regs[code[d + 3 + i]] }
+                        sp += n + 1
+                        stack[sp - 1] = 4 | (d << 4)
+                        v = x
+                        top = 0
+                        mode = 1
+                    }
+                }
+                3 => {
+                    let dst = code[pc + 1]
+                    let n = code[pc + 3]
+                    if dst > top || dst >= 256 || n == 0 { return 0 }
+                    if hp + n + 1 > room {
+                        st[11] = n + 1
+                        return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
+                    }
+                    heap[hp] = code[pc + 2] | (n << 32)
+                    for i in 0..n { heap[hp + 1 + i] = operand(regs, code[pc + 4 + i]) }
+                    regs[dst] = hp << 3
+                    hp += n + 1
+                    if dst == top { top += 1 }
+                    pc += 4 + n
+                }
+                4 => {
+                    let dst = code[pc + 1]
+                    let n = code[pc + 4]
+                    if dst > top || dst >= 256 { return 0 }
+                    if hp + n + 2 > room {
+                        st[11] = n + 2
+                        return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
+                    }
+                    heap[hp] = code[pc + 2] | ((n + 1) << 32)
+                    heap[hp + 1] = code[pc + 3]
+                    for i in 0..n { heap[hp + 2 + i] = operand(regs, code[pc + 5 + i]) }
+                    regs[dst] = hp << 3
+                    hp += n + 2
+                    if dst == top { top += 1 }
+                    pc += 5 + n
+                }
+                5 => {
+                    let dst = code[pc + 1]
+                    let o = code[pc + 2]
+                    let x = operand(regs, code[pc + 3])
+                    let y = operand(regs, code[pc + 4])
+                    if dst > top || dst >= 256 { return 0 }
+                    let r = quick(o, x, y)
+                    if r == 0 {
+                        if limbs(code, heap, x) == 0 || limbs(code, heap, y) == 0 { return 0 }
+                        if (o == 6 || o == 7) && y == 1 {
+                            r = if o == 6 { 1 } else { x }
+                        } else if (o == 6 || o == 7) && compare(code, heap, big, x, y) == 0 {
+                            r = if o == 6 { 1 } else { x }
+                        } else {
+                            let need = large_size(code, heap, o, x, y)
+                            if need == 0 {
+                                st[10] = o
+                                return save(mut st, now, 3, pc, 0, sp, hp, top, 6)
+                            }
+                            if hp + need > room {
+                                st[11] = need
+                                return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
+                            }
+                            now += need >> 2
+                            r = large(code, mut heap, big, o, x, y, hp)
+                            if r == 0 { return 0 }
+                            if (r & 1) == 0 { hp += size_of(heap[r >> 3]) + 1 }
+                        }
+                    }
+                    regs[dst] = r
+                    if dst == top { top += 1 }
+                    pc += 5
+                }
+                6 => {
+                    let x = operand(regs, code[pc + 1])
+                    let dst = code[pc + 2]
+                    let n = code[pc + 3]
+                    if dst > top { return 0 }
+                    if (x & 7) == 2 {
+                        let g = (x >> 3) * 4
+                        if glob[g] != 7 { return 0 }
+                        let k = glob[g + 1]
+                        if k >= n || code[pc + 5 + 2 * k] != 0 { return 0 }
+                        top = dst
+                        pc = code[pc + 4 + 2 * k]
+                    } else {
+                        if (x & 7) != 0 { return 0 }
+                        let p = x >> 3
+                        let h = heap[p]
+                        let k = (h >> 4) & 268435455
+                        if (h & 15) != 5 || k >= n { return 0 }
+                        let m = code[pc + 5 + 2 * k]
+                        if m != size_of(h) || dst + m > 256 { return 0 }
+                        for i in 0..m { regs[dst + i] = heap[p + 1 + i] }
+                        top = dst + m
+                        pc = code[pc + 4 + 2 * k]
+                    }
+                }
+                7 => {
+                    let x = operand(regs, code[pc + 1])
+                    let dst = code[pc + 2]
+                    if dst > top || dst >= 256 { return 0 }
+                    if (x & 1) == 1 {
+                        if x == 1 {
+                            top = dst
+                            pc = code[pc + 3]
+                        } else {
+                            regs[dst] = x - 2
+                            top = dst + 1
+                            pc = code[pc + 4]
+                        }
+                    } else {
+                        let n = limbs(code, heap, x)
+                        if n == 0 { return 0 }
+                        if hp + n + 1 > room {
+                            st[11] = n + 1
+                            return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
+                        }
+                        let r = large(code, mut heap, big, 1, x, 3, hp)
+                        if (r & 1) == 0 { hp += size_of(heap[r >> 3]) + 1 }
+                        regs[dst] = r
+                        top = dst + 1
+                        pc = code[pc + 4]
+                    }
+                }
+                8 => {
+                    v = operand(regs, code[pc + 1])
+                    top = 0
+                    mode = 2
+                }
+                9 => {
+                    let dst = code[pc + 1]
+                    if dst > top || dst >= 256 { return 0 }
+                    let x = settle(glob, heap, operand(regs, code[pc + 3]))
+                    let y = settle(glob, heap, operand(regs, code[pc + 4]))
+                    let r = quick(code[pc + 2], x, y)
+                    if r == 0 {
+                        if hp + 4 > room {
+                            st[11] = 4
+                            return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
+                        }
+                        heap[hp] = 2 | (3u64 << 32)
+                        heap[hp + 1] = code[pc + 5]
+                        heap[hp + 2] = x
+                        heap[hp + 3] = y
+                        r = hp << 3
+                        hp += 4
+                    }
+                    regs[dst] = r
+                    if dst == top { top += 1 }
+                    pc += 6
+                }
+                10 => {
+                    let dst = code[pc + 1]
+                    let x = operand(regs, code[pc + 2])
+                    let k = operand(regs, code[pc + 3])
+                    let m = operand(regs, code[pc + 4])
+                    if dst > top || dst >= 256 { return 0 }
+                    if (m & 1) == 0 || (k & 1) == 0 {
+                        // Fall through to the two general instructions that follow.
+                        if limbs(code, heap, k) == 0 || limbs(code, heap, m) == 0 { return 0 }
+                        pc += 6
+                    } else {
+                        let n = limbs(code, heap, x)
+                        if n == 0 { return 0 }
+                        let i = k >> 7
+                        let r: u64 = 0
+                        if i < n {
+                            let j = (k >> 1) & 63
+                            r = limb(code, heap, big, x, i) >> j
+                            if j != 0 { r = r | (limb(code, heap, big, x, i + 1) << (64 - j)) }
+                        }
+                        regs[dst] = ((r & (m >> 1)) << 1) | 1
+                        if dst == top { top += 1 }
+                        pc = code[pc + 5]
+                    }
+                }
+                11 => {
+                    let dst = code[pc + 1]
+                    let x = operand(regs, code[pc + 2])
+                    let i = code[pc + 3]
+                    if dst > top || dst >= 256 || (x & 7) != 0 { return 0 }
+                    let h = heap[x >> 3]
+                    if (h & 15) != 5 || i >= size_of(h) { return 0 }
+                    regs[dst] = heap[(x >> 3) + 1 + i]
+                    if dst == top { top += 1 }
+                    pc += 4
+                }
+                12 => {
+                    let dst = code[pc + 1]
+                    let x = operand(regs, code[pc + 3])
+                    let y = operand(regs, code[pc + 4])
+                    if dst > top || dst >= 256 || limbs(code, heap, x) == 0 || limbs(code, heap, y) == 0 { return 0 }
+                    let c = compare(code, heap, big, x, y)
+                    now += limbs(code, heap, x) >> 4
+                    let yes = if code[pc + 2] == 4 { c == 1 } else { c < 2 }
+                    regs[dst] = if yes { code[pc + 5] } else { code[pc + 6] }
+                    if dst == top { top += 1 }
+                    pc += 7
+                }
+                13 => {
+                    let x = operand(regs, code[pc + 1])
+                    let y = operand(regs, code[pc + 2])
+                    if x != y {
+                        if limbs(code, heap, x) == 0 || limbs(code, heap, y) == 0 { return 0 }
+                        if compare(code, heap, big, x, y) != 1 { return 0 }
+                    } else if (x & 7) == 2 {
+                        if glob[(x >> 3) * 4] != 7 { return 0 }
+                    }
+                    pc += 3
+                }
+                15 => {
+                    let site = code[pc + 1] & 4294967295
+                    let last = code[pc + 1] != site
+                    let f = settle(glob, heap, operand(regs, code[pc + 2]))
+                    let n = code[pc + 3]
+                    if n == 0 || n > 200 { return 0 }
+                    if sp + n + 6 > space { return save(mut st, now, 0, pc, 0, sp, hp, top, 5) }
+                    let use = memo.len() > MEMO_SITES && is_value(glob, heap, f)
+                    if use {
+                        if site >= MEMO_SITES { return 0 }
+                        let c = memo[site] & 4294967295
+                        use = c < 1024 || (memo[site] >> 32) * 16 > c
+                    }
+                    let found = false
+                    if use {
+                        let words = n + 2
+                        let h = mix(17, digest(code, glob, heap, big, f, 2))
+                        let e = identity(code, glob, heap, big, f)
+                        let whole = true
+                        let object = (e & 1) == 0
+                        e = mix(19, e)
+                        for i in 0..n {
+                            let a = settle(glob, heap, operand(regs, code[pc + 4 + i]))
+                            h = mix(h, digest(code, glob, heap, big, a, 2))
+                            let d = identity(code, glob, heap, big, a)
+                            if d == 0 { whole = false } else if (d & 1) == 0 { object = true }
+                            e = mix(e, d)
+                            words += snapshot_size(heap, a)
+                        }
+                        h = structure_hash(h)
+                        let slot = memo_find(memo, h)
+                        let tries: u64 = if whole && object { 2 } else { 1 }
+                        while tries > 0 && !found {
+                            tries -= 1
+                            if slot != 0 {
+                                let key = memo[slot + 1] >> 3
+                                let left: u64 = 0
+                                if size_of(heap[key]) == n + 1 { left = equal(code, glob, heap, big, heap[key + 1], f, 64) }
+                                let i: u64 = 0
+                                while left > 0 && i < n {
+                                    left = equal(code, glob, heap, big, heap[key + 2 + i], operand(regs, code[pc + 4 + i]), left)
+                                    i += 1
+                                }
+                                found = left > 0
+                            }
+                            if !found && tries > 0 { slot = memo_find(memo, identity_hash(e)) }
+                        }
+                        st[12] = now
+                        if found {
+                            memo[site] += 4294967296
+                            memo[slot + 3] = memo[slot + 3] | 1
+                            v = memo[slot + 2]
+                            top = 0
+                            mode = 2
+                        } else if last && sp > 0 && (stack[sp - 1] & 31) == 21 {
+                            // At most one tail call per frame is recorded, so loops need no stack.
+                            memo[site] += 1
+                        } else {
+                            if words > n + 2 { words += n + 2 }
+                            if hp + words > room {
+                                st[11] = words
+                                return save(mut st, now, 0, pc, 0, sp, hp, top, 4)
+                            }
+                            let key = hp
+                            heap[key] = 5 | ((n + 1) << 32)
+                            heap[key + 1] = f
+                            hp += n + 2
+                            for i in 0..n {
+                                let a = settle(glob, heap, operand(regs, code[pc + 4 + i]))
+                                let k = snapshot_size(heap, a)
+                                if k > 0 {
+                                    for j in 0..k { heap[hp + j] = heap[(a >> 3) + j] }
+                                    a = hp << 3
+                                    hp += k
+                                }
+                                heap[key + 2 + i] = a
+                            }
+                            stack[sp] = if whole && !object { 1 } else { key << 3 }
+                            if words > n + 2 {
+                                stack[sp] = hp << 3
+                                heap[hp] = 5 | ((n + 1) << 32)
+                                heap[hp + 1] = f
+                                for i in 0..n { heap[hp + 2 + i] = operand(regs, code[pc + 4 + i]) }
+                                hp += n + 2
+                            }
+                            stack[sp + 1] = key << 3
+                            stack[sp + 2] = h
+                            stack[sp + 3] = (now << 1) | 1
+                            stack[sp + 4] = 5 | (if last { 16 } else { 0 }) | (site << 8)
+                            sp += 5
+                        }
+                    }
+                    if !found {
+                        for i in 0..n { stack[sp + i] = operand(regs, code[pc + 4 + i]) }
+                        sp += n + 1
+                        stack[sp - 1] = 1 | (n << 4)
+                        v = f
+                        top = 0
+                        mode = 1
+                    }
+                }
+                16 => {
+                    let dst = code[pc + 1]
+                    let x = operand(regs, code[pc + 3])
+                    let y = operand(regs, code[pc + 4])
+                    let m = operand(regs, code[pc + 5])
+                    if dst > top || dst >= 256 { return 0 }
+                    // Exponents stay far below the size limit of the exact operation.
+                    if (x & y & m & 1) == 0 || m == 1 || (code[pc + 2] == 3 && y > 131072) {
+                        pc += 7
+                    } else {
+                        let r = if code[pc + 2] == 3 { pow_mod(x >> 1, y >> 1, m >> 1) } else { mul_mod(x >> 1, y >> 1, m >> 1) }
+                        regs[dst] = (r << 1) | 1
+                        if dst == top { top += 1 }
+                        pc = code[pc + 6]
+                    }
+                }
+                _ => { return 0 }
+            }
+        } else if mode == 1 {
+            // Enter v. Pending arguments, if any, are on the stack.
+            let tag = v & 7
+            if (v & 1) == 1 || tag == 6 {
+                mode = 2
+            } else if tag == 2 {
+                let g = (v >> 3) * 4
+                let kind = glob[g]
+                if kind == 1 || kind == 4 || kind == 7 {
+                    mode = 2
+                } else if kind == 3 {
+                    v = glob[g + 1]
+                } else if kind == 2 {
+                    if sp + 1 > space { return save(mut st, now, 1, 0, v, sp, hp, 0, 5) }
+                    stack[sp] = 3 | ((v >> 3) << 4)
+                    sp += 1
+                    glob[g] = 5
+                    pc = glob[g + 1]
+                    if code[pc] != 0 || code[pc + 1] != 0 { return 0 }
+                    pc += 3
+                    top = 0
+                    mode = 0
+                } else if kind == 0 {
+                    st[7] = v >> 3
+                    return save(mut st, now, 1, 0, v, sp, hp, 0, 3)
+                } else { return 0 }
+            } else if tag == 0 {
+                let p = v >> 3
+                let h = heap[p]
+                let kind = h & 15
+                if (kind >= 3 && kind <= 6) || kind == 10 {
+                    mode = 2
+                } else if kind == 7 {
+                    v = heap[p + 1]
+                } else if kind == 1 {
+                    if sp + 2 > space { return save(mut st, now, 1, 0, v, sp, hp, 0, 5) }
+                    stack[sp] = v
+                    stack[sp + 1] = 2
+                    sp += 2
+                    pc = heap[p + 1]
+                    let n = size_of(h) - 1
+                    if code[pc] != 0 || code[pc + 1] != n || n > 256 { return 0 }
+                    for i in 0..n { regs[i] = heap[p + 2 + i] }
+                    heap[p] = 8 | (size_of(h) << 32)
+                    pc += 3
+                    top = n
+                    mode = 0
+                } else if kind == 2 {
+                    let n = size_of(h) - 1
+                    if sp + n + 3 > space { return save(mut st, now, 1, 0, v, sp, hp, 0, 5) }
+                    stack[sp] = v
+                    stack[sp + 1] = 2
+                    sp += 2
+                    for i in 0..n { stack[sp + i] = heap[p + 2 + i] }
+                    if n > 0 {
+                        sp += n + 1
+                        stack[sp - 1] = 1 | (n << 4)
+                    }
+                    heap[p] = 8 | (size_of(h) << 32)
+                    v = heap[p + 1]
+                } else { return 0 }
+            } else { return 0 }
+        } else {
+            // Return the value v to the topmost frame.
+            if sp == 0 { return save(mut st, now, 2, 0, v, sp, hp, 0, 1) }
+            let h = stack[sp - 1]
+            let kind = h & 15
+            if kind == 4 {
+                let d = h >> 4
+                let dst = code[d + 1]
+                let n = code[d + 2]
+                if dst >= 256 { return 0 }
+                sp -= n + 1
+                if n != dst { for i in 0..dst { regs[i] = 1 } }
+                for i in 0..n {
+                    let r = code[d + 3 + i]
+                    if r >= dst { return 0 }
+                    regs[r] = stack[sp + i]
+                }
+                regs[dst] = v
+                top = dst + 1
+                pc = code[d]
+                mode = 0
+            } else if kind == 2 {
+                let p = stack[sp - 2] >> 3
+                if (heap[p] & 15) != 8 { return 0 }
+                heap[p] = 7 | (size_of(heap[p]) << 32)
+                heap[p + 1] = v
+                sp -= 2
+            } else if kind == 3 {
+                let g = (h >> 4) * 4
+                if glob[g] != 5 { return 0 }
+                glob[g] = 3
+                glob[g + 1] = v
+                sp -= 1
+            } else if kind == 5 {
+                let start = stack[sp - 2] >> 1
+                let site = h >> 8
+                if (memo[site] & 4294967295) < 4294967295 { memo[site] += 1 }
+                if st[12] != start || now - start >= MEMO_SHORT || ((v & 7) == 0 && (heap[v >> 3] & 15) < 6) {
+                    memo_store(mut memo, mut st, stack[sp - 3], stack[sp - 4], v, site, now - start)
+                    let other = stack[sp - 5]
+                    if other != 1 {
+                        let h = key_identity(code, glob, heap, big, other >> 3)
+                        if h != 0 { memo_store(mut memo, mut st, h, other, v, site, now - start) }
+                    }
+                }
+                sp -= 5
+            } else if kind == 1 {
+                // Apply. Find the arity and any arguments held by the function.
+                let n = h >> 4
+                let base = sp - 1 - n
+                let f = v
+                let held: u64 = 0
+                let own: u64 = 0
+                if (f & 7) == 0 && (heap[f >> 3] & 15) == 4 {
+                    own = f >> 3
+                    held = size_of(heap[own]) - 1
+                    f = heap[own + 1]
+                }
+                let arity: u64 = 0
+                let target: u64 = 0
+                let ctor = false
+                if (f & 7) == 2 {
+                    let g = (f >> 3) * 4
+                    if glob[g] == 1 {
+                        target = glob[g + 1]
+                        arity = glob[g + 2]
+                    } else if glob[g] == 4 {
+                        ctor = true
+                        arity = glob[g + 2]
+                    } else { return 0 }
+                } else if (f & 7) == 0 && (heap[f >> 3] & 15) == 3 {
+                    target = heap[(f >> 3) + 1]
+                    arity = code[target]
+                } else { return 0 }
+                if arity == 0 || arity > 255 || held >= arity { return 0 }
+                let need = arity - held
+                if n < need {
+                    // Merge with an adjacent argument frame or build a partial application.
+                    if base > 0 && (stack[base - 1] & 15) == 1 {
+                        let m = stack[base - 1] >> 4
+                        // Frames are stored with the first argument at the bottom of each
+                        // group and the nearest group on top. Rotate through registers.
+                        if n + m > 255 { return 0 }
+                        for i in 0..n { regs[i] = stack[base + i] }
+                        for i in 0..m { regs[n + i] = stack[base - 1 - m + i] }
+                        base -= m + 1
+                        for i in 0..(n + m) { stack[base + i] = regs[i] }
+                        sp = base + n + m + 1
+                        stack[sp - 1] = 1 | ((n + m) << 4)
+                    } else {
+                        let size = 1 + held + n
+                        if hp + size + 1 > room {
+                            st[11] = size + 1
+                            return save(mut st, now, 2, 0, v, sp, hp, 0, 4)
+                        }
+                        heap[hp] = 4 | (size << 32)
+                        heap[hp + 1] = f
+                        for i in 0..held { heap[hp + 2 + i] = heap[own + 2 + i] }
+                        for i in 0..n { heap[hp + 2 + held + i] = stack[base + i] }
+                        v = hp << 3
+                        hp += size + 1
+                        sp = base
+                    }
+                } else if ctor {
+                    let g = (f >> 3) * 4
+                    let skip = glob[g + 3]
+                    let fields = arity - skip
+                    if fields == 0 {
+                        v = f + 8
+                    } else {
+                        if hp + fields + 1 > room {
+                            st[11] = fields + 1
+                            return save(mut st, now, 2, 0, v, sp, hp, 0, 4)
+                        }
+                        heap[hp] = 5 | (glob[g + 1] << 4) | (fields << 32)
+                        for i in 0..fields {
+                            let j = skip + i
+                            heap[hp + 1 + i] = if j < held { heap[own + 2 + j] } else { stack[base + j - held] }
+                        }
+                        v = hp << 3
+                        hp += fields + 1
+                    }
+                    let rest = n - need
+                    if rest == 0 { sp = base } else { return 0 }
+                } else {
+                    for i in 0..held { regs[i] = heap[own + 2 + i] }
+                    for i in 0..need { regs[held + i] = stack[base + i] }
+                    let k = code[target + 1]
+                    top = arity
+                    if (f & 7) == 0 {
+                        if k + 1 != size_of(heap[f >> 3]) || arity + k > 255 { return 0 }
+                        for i in 0..k { regs[arity + i] = heap[(f >> 3) + 2 + i] }
+                        top += k
+                    } else if k != 0 { return 0 }
+                    if code[target + 2] == 1 {
+                        regs[top] = f
+                        top += 1
+                    }
+                    let rest = n - need
+                    if rest == 0 { sp = base } else {
+                        for i in 0..rest { stack[base + i] = stack[base + need + i] }
+                        sp = base + rest + 1
+                        stack[sp - 1] = 1 | (rest << 4)
+                    }
+                    pc = target + 3
+                    mode = 0
+                }
+            } else { return 0 }
+        }
+    }
+}
+
+// Copy one word's referent into the new heap and return its new address.
+// Indirections disappear here. Never look through a global: its value may
+// already be an address in the new heap.
+priv fn forward(mut from: [u64], mut into: [u64], mut st: [u64], x: u64) -> u64 {
+    let v = x
+    while (v & 7) == 0 && (from[v >> 3] & 15) == 7 { v = from[(v >> 3) + 1] }
+    if (v & 7) != 0 { return v }
+    let p = v >> 3
+    let h = from[p]
+    let kind = h & 15
+    if kind == 9 { return from[p + 1] }
+    // A suspension under evaluation only needs room for its result.
+    let n = if kind == 8 { 1 } else { size_of(h) }
+    let at = st[4]
+    into[at] = (h & 4294967295) | (n << 32)
+    for i in 1..=n { into[at + i] = from[p + i] }
+    st[4] = at + n + 1
+    from[p] = 9 | (n << 32)
+    from[p + 1] = at << 3
+    at << 3
+}
+
+// Cheney copy. Returns the new heap pointer, 0 on malformed input. The new
+// heap must be at least as large as the used part of the old one.
+@export("blooded_collect")
+pub fn collect(code: [u64], mut glob: [u64], mut from: [u64], mut into: [u64],
+               mut stack: [u64], mut regs: [u64], mut st: [u64], mut memo: [u64], big: [u64]) -> u64 {
+    if into.len() < st[4] { return 0 }
+    st[4] = 1
+    let scan: u64 = 1
+    st[2] = forward(mut from, mut into, mut st, st[2])
+    for i in 0..st[5] { regs[i] = forward(mut from, mut into, mut st, regs[i]) }
+    let g: u64 = 0
+    while g < glob.len() {
+        if glob[g] == 3 { glob[g + 1] = forward(mut from, mut into, mut st, glob[g + 1]) }
+        g += 4
+    }
+    let m: u64 = MEMO_SITES
+    while m < memo.len() {
+        if st[14] != 0 && memo[m] != 0 && (memo[m + 3] & 1) == 0 {
+            let c = memo[memo[m + 3] >> 48]
+            if st[14] == 2 || (c >> 32) * 8 < (c & 4294967295) { memo[m] = 0 }
+        }
+        if memo[m] != 0 {
+            memo[m + 3] = (memo[m + 3] >> 1) << 1
+            memo[m + 1] = forward(mut from, mut into, mut st, memo[m + 1])
+            memo[m + 2] = forward(mut from, mut into, mut st, memo[m + 2])
+        }
+        m += 4
+    }
+    let sp = st[3]
+    while sp > 0 {
+        let h = stack[sp - 1]
+        let kind = h & 15
+        if kind == 0 || kind > 5 { return 0 }
+        let n = if kind == 1 { h >> 4 } else if kind == 2 { 1 } else if kind == 3 { 0 } else if kind == 5 { 4 } else { code[(h >> 4) + 2] }
+        if n >= sp { return 0 }
+        for i in (sp - 1 - n)..(sp - 1) { stack[i] = forward(mut from, mut into, mut st, stack[i]) }
+        sp -= n + 1
+    }
+    while scan < st[4] {
+        let h = into[scan]
+        let kind = h & 15
+        let n = size_of(h)
+        if kind == 2 || kind == 4 || kind == 5 {
+            for i in 1..=n { into[scan + i] = forward(mut from, mut into, mut st, into[scan + i]) }
+        } else if kind == 1 || kind == 3 {
+            for i in 2..=n { into[scan + i] = forward(mut from, mut into, mut st, into[scan + i]) }
+        } else if kind != 6 && kind != 8 && kind != 10 { return 0 }
+        scan += n + 1
+    }
+    // Identity hashes depend on the new addresses. Park the entries behind the
+    // live objects, since storing one may displace another.
+    let at = st[4]
+    m = MEMO_SITES
+    while m < memo.len() {
+        if (memo[m] & 3) == 3 {
+            memo[m] = 0
+            if at + 3 <= into.len() {
+                for i in 0..3 { into[at + i] = memo[m + 1 + i] }
+                at += 3
+            }
+        }
+        m += 4
+    }
+    let k = st[4]
+    while k < at {
+        let h = key_identity(code, glob, into, big, into[k] >> 3)
+        if h != 0 { memo_store(mut memo, mut st, h, into[k], into[k + 1], into[k + 2] >> 48, (into[k + 2] & COST) >> 1) }
+        k += 3
+    }
+    st[4]
+}
+
+test "arithmetic beyond one word" {
+    let code: [u64; 8] = [2, 0, 1, 1, 9223372036854775808, 0, 0, 0]
+    let heap: [u64; 32] = [0; 32]
+    let big: [u64; 1] = [0]
+    let two64: u64 = 6
+    let two63: u64 = (3 << 3) | 6
+    // 2^64 - 1 is a one word heap object, 2^64 - 2^63 is the other literal
+    let v = large(code[0..8], mut heap[0..32], big[0..1], 1, two64, 3, 1)
+    assert v == 8 && heap[1] == (6 | (1u64 << 32)) && heap[2] == 18446744073709551615
+    let w = large(code[0..8], mut heap[0..32], big[0..1], 1, two64, two63, 4)
+    assert compare(code[0..8], heap[0..32], big[0..1], w, two63) == 1
+    assert large(code[0..8], mut heap[0..32], big[0..1], 1, two63, two64, 8) == 1
+    let s = large(code[0..8], mut heap[0..32], big[0..1], 0, v, 3, 8)
+    assert compare(code[0..8], heap[0..32], big[0..1], s, two64) == 1
+    // 2^64 mod (2^64 - 1) = 1, 2^64 / 2^63 = 2, (2^63) mod (2^64 - 1) keeps the high bit
+    assert large(code[0..8], mut heap[0..32], big[0..1], 7, two64, v, 12) == 3
+    assert large(code[0..8], mut heap[0..32], big[0..1], 6, two64, two63, 12) == 5
+    let r = large(code[0..8], mut heap[0..32], big[0..1], 7, two63, v, 12)
+    assert compare(code[0..8], heap[0..32], big[0..1], r, two63) == 1
+    // shifts across the word boundary
+    let up = large(code[0..8], mut heap[0..32], big[0..1], 12, 3, (64 << 1) | 1, 16)
+    assert compare(code[0..8], heap[0..32], big[0..1], up, two64) == 1
+    assert large(code[0..8], mut heap[0..32], big[0..1], 13, two64, (63 << 1) | 1, 20) == 5
+    assert large(code[0..8], mut heap[0..32], big[0..1], 13, two64, (65 << 1) | 1, 20) == 1
+    // (2^64 - 1)^2 = 2^128 - 2^65 + 1
+    let m = large(code[0..8], mut heap[0..32], big[0..1], 2, v, v, 20)
+    assert heap[(m >> 3) + 1] == 1 && heap[(m >> 3) + 2] == 18446744073709551614
+}
+
+priv fn n(x: u64) -> u64 { (x << 1) | 1 }
+
+test "immediate operations agree with natural number semantics" {
+    assert quick(1, n(2), n(7)) == n(0)
+    assert quick(6, n(5), n(0)) == n(0) && quick(7, n(5), n(0)) == n(5)
+    assert quick(2, n(4611686018427387904), n(2)) == 0
+    assert quick(2, n(4294967296), n(2147483647)) == n(9223372032559808512)
+    assert quick(0, n(9223372036854775807), n(1)) == 0
+    assert quick(12, n(1), n(62)) == n(4611686018427387904) && quick(12, n(1), n(63)) == 0
+    assert quick(12, n(0), n(1000)) == n(0) && quick(13, n(5), n(64)) == n(0)
+    assert quick(3, n(0), n(0)) == n(1) && quick(3, n(3), n(39)) == n(4052555153018976267)
+    assert quick(3, n(3), n(40)) == 0 && quick(3, n(1), n(5000)) == n(1) && quick(3, n(0), n(9)) == n(0)
+    assert quick(8, n(12), n(18)) == n(6) && quick(8, n(0), n(5)) == n(5) && quick(8, n(5), n(0)) == n(5)
+    assert quick(9, n(12), n(10)) == n(8) && quick(11, n(12), n(10)) == n(6) && quick(10, n(12), n(10)) == n(14)
+}
+
+// Small programs assembled by hand. The bridge emits the same encoding.
+test "constants are evaluated once and calls return to the update frame" {
+    // f x = x + x, applied to the suspension 20 + 1 through a constant.
+    let code: [u64; 64] = [0; 64]
+    let main: [u64; 13] = [0, 0, 0, 9, 0, 0, 41, 26, 34, 0, 34, 1, 4]
+    for i in 0..13 { code[1 + i] = main[i] }
+    // f at 20: force r0 into r1, add, return
+    let f: [u64; 17] = [1, 0, 0, 2, 1, 4, 34, 5, 2, 0, 12, 12, 8, 20, 27, 1, 0]
+    for i in 0..17 { code[20 + i] = f[i] }
+    let glob: [u64; 24] = [6, 0, 0, 0, 6, 0, 0, 0, 2, 1, 0, 1, 3, 3, 0, 0, 1, 20, 1, 0, 0, 0, 0, 0]
+    let heap: [u64; 64] = [0; 64]
+    let stack: [u64; 64] = [0; 64]
+    let regs: [u64; 512] = [1; 512]
+    let st: [u64; 16] = [0; 16]
+    let memo: [u64; 1] = [0]
+    st[0] = 1
+    st[2] = 18
+    st[4] = 1
+    // LAZY needs both operands to be immediate: 20 + (constant 3 = 1) = 21
+    assert run_machine(code[0..64], mut glob[0..24], mut heap[0..64], mut stack[0..64],
+                       mut regs[0..512], mut st[0..16], mut memo[0..0], code[0..0], 1000) == 1
+    assert st[2] == (42 << 1) | 1 && glob[8] == 3 && glob[9] == st[2]
+}
+
+test "residues agree with exact arithmetic" {
+    assert pow_mod(3, 0, 1) == 0 && pow_mod(0, 0, 7) == 1 && pow_mod(0, 5, 7) == 0
+    assert pow_mod(7, 5, 1000) == 807 && pow_mod(2, 200, 1000007) == 446616
+    let m: u64 = 9223372036854775783
+    assert pow_mod(3, m - 1, m) == 1
+    assert mul_mod(m - 1, m - 1, m) == 1 && mul_mod(m, m, m) == 0
+    assert mul_mod(18446744073709551615, 18446744073709551615, 10) == 5
+}
+
+test "collection keeps shared structure, drops indirections and rejects bad frames" {
+    let code: [u64; 8] = [0; 8]
+    // object 1: pair (2, 5); object 4: indirection to 1; object 6: pair (4, 1)
+    let from: [u64; 16] = [0, 5 | (2u64 << 32), 5, 11, 7 | (1u64 << 32), 8, 5 | (2u64 << 32), 32, 8, 0, 0, 0, 0, 0, 0, 0]
+    let into: [u64; 16] = [0; 16]
+    // A global evaluated to object 1. The stack refers to the same global.
+    let glob: [u64; 4] = [3, 8, 0, 0]
+    let stack: [u64; 4] = [48, 2, 33, 0]
+    let regs: [u64; 4] = [1; 4]
+    let st: [u64; 16] = [0; 16]
+    let memo: [u64; 1] = [0]
+    st[2] = 1
+    st[3] = 3
+    st[4] = 9
+    let live = collect(code[0..8], mut glob[0..4], mut from[0..16], mut into[0..16], mut stack[0..4], mut regs[0..4], mut st[0..16], mut memo[0..0], code[0..0])
+    assert live == 7 && stack[1] == 2
+    let p = stack[0] >> 3
+    assert into[p + 1] == into[p + 2] && into[p + 1] == glob[1]
+    assert into[(glob[1] >> 3) + 1] == 5 && into[(glob[1] >> 3) + 2] == 11
+    st[3] = 1
+    stack[0] = 6
+    assert collect(code[0..8], mut glob[0..4], mut into[0..16], mut from[0..16], mut stack[0..4], mut regs[0..4], mut st[0..16], mut memo[0..0], code[0..0]) == 0
+}

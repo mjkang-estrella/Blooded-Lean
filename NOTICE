@@ -1,8 +1,8 @@
 Blooded-Lean
 
-kernel/natural.blood adapts small_operation from BLean (Apache License 2.0).
+kernel/machine.blood uses the operation numbers and small operand rules of
+small_operation in BLean (Apache License 2.0). The rest is local.
 https://github.com/querygraph/blean/blob/bccef604228d471ac95bc7340c908374f130a11d/kernel/natural.blood
-The C export, operand guard, return encoding and tests are local additions.
 BLean includes software adapted from Lean 4.
 
 patches/lean-4.33.1.patch modifies Lean 4's kernel/type_checker.cpp.

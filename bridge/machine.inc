@@ -1,0 +1,681 @@
+// Included in namespace lean by the patched type_checker.cpp. Owns every
+// buffer of the abstract machine in kernel/machine.blood, compiles constants
+// when the machine first needs them and performs superlinear arithmetic.
+namespace machine {
+using blooded::stats;
+using blooded::count;
+static name * bool_false = nullptr;
+static name * of_nat = nullptr;
+
+#include "compile.inc"
+
+static bool parse_debug() { return std::getenv("BLOODED_DEBUG") != nullptr; }
+static const bool debug = parse_debug();
+
+// Long numbers live outside the moving heap, in address space that is reserved
+// once and filled from the bottom. A collection leaves gaps between live blocks
+// and later allocations fill the gaps in order.
+struct Arena {
+    static constexpr size_t reserved = 1ULL << 29, wide = 256, least_budget = 1 << 19;
+    struct Block { size_t header, offset, size; }; // heap index of the WIDE object
+    Word * data = nullptr;
+    size_t top = 0, budget = least_budget, live = 0;
+    std::vector<Block> blocks;
+    std::vector<std::pair<size_t, size_t>> gaps; // offset and size, last one first
+    ~Arena() { if (data) munmap(data, reserved * sizeof(Word)); }
+    static constexpr size_t none = -1;
+    // Space for n words, or none. The caller trims the result with commit.
+    size_t allocate(size_t n) {
+        if (!data) {
+            void * p = mmap(nullptr, reserved * sizeof(Word), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) return none;
+            data = static_cast<Word *>(p);
+        }
+        while (!gaps.empty() && gaps.back().second < n) gaps.pop_back();
+        if (!gaps.empty()) return gaps.back().first;
+        return top + n <= reserved ? top : none;
+    }
+    void commit(size_t header, size_t offset, size_t n) {
+        blocks.push_back({header, offset, n});
+        budget -= std::min(budget, n);
+        if (offset == top) top += n;
+        else { gaps.back().first += n; gaps.back().second -= n; }
+    }
+    // Keep the blocks whose header was moved out of the old heap.
+    void sweep(Word const * old) {
+        size_t kept = 0;
+        for (Block & b : blocks) if ((old[b.header] & 15) == 9) blocks[kept++] = {old[b.header + 1] >> 3, b.offset, b.size};
+        blocks.resize(kept);
+        std::sort(blocks.begin(), blocks.end(), [](Block const & a, Block const & b) { return a.offset < b.offset; });
+        gaps.clear();
+        size_t at = live = 0;
+        for (Block const & b : blocks) {
+            if (b.offset - at >= wide) gaps.push_back({at, b.offset - at});
+            at = b.offset + b.size;
+            live += b.size;
+        }
+        std::reverse(gaps.begin(), gaps.end());
+        size_t old_top = top;
+        top = at;
+        if (old_top > at + (1 << 22)) madvise(data + at, (old_top - at) * sizeof(Word), MADV_DONTNEED);
+        budget = std::max(least_budget, live);
+    }
+    void clear() {
+        blocks.clear(); gaps.clear();
+        if (top > least_budget) madvise(data, top * sizeof(Word), MADV_DONTNEED);
+        top = live = 0;
+        budget = least_budget;
+    }
+};
+
+// Buffers survive between checks on a thread, values and code do not.
+struct Buffers { std::vector<Word> heap, spare, stack, code, glob, memo; };
+static thread_local Buffers pool;
+
+constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13, max_stack = 1 << 24;
+constexpr size_t retained = 1 << 20;
+// Table of shared calls, see machine.blood: counters, then entries of four words.
+constexpr size_t memo_sites = 4096, first_memo = 4 << 12, max_memo = 4 << 18;
+constexpr Word chunk = 1 << 16, max_time = 1ULL << 34;
+
+struct Machine {
+    environment env;
+    std::vector<Word> code, glob, heap, spare, stack, regs, memo;
+    Arena arena;
+    unsigned sites = 0;              // calls that may use the memo table
+    size_t kept = 0;                 // live words after the last collection
+    Word st[16];
+    std::vector<expr> sources;       // expression behind a pending global
+    std::vector<char> named;         // global is a constant
+    std::unordered_map<name, unsigned, NameHash> names;
+    std::unordered_map<expr, unsigned, ExprHash> terms;
+    std::unordered_map<name, Constant_, NameHash> constants;
+    std::unordered_map<name, bool, NameHash> prop_valued;
+    std::vector<std::pair<expr, Word>> literals;
+    long credit = 1L << 26;          // steps that declined runs may still waste
+
+    explicit Machine(environment const & e): env(e), regs(512, 1) {
+        heap.swap(pool.heap); spare.swap(pool.spare); stack.swap(pool.stack);
+        code.swap(pool.code); glob.swap(pool.glob); memo.swap(pool.memo);
+        if (heap.size() < first_heap) heap.assign(first_heap, 0);
+        if (stack.size() < first_stack) stack.resize(first_stack);
+        code.clear(); glob.clear(); memo.clear();
+        code.push_back(0);
+        std::fill(st, st + 16, 0);
+        st[4] = 1;
+        for (int i = 0; i < 2; ++i) add_global(Unavailable, 0, 0, 0, expr(), false);
+    }
+    ~Machine() {
+        if (debug) for (size_t i = 0; i < sites && i < memo.size(); ++i)
+            if (memo[i]) std::cerr << "machine: site " << i << " lookups=" << (memo[i] & 0xffffffff) << " hits=" << (memo[i] >> 32) << "\n";
+        if (heap.size() > retained) std::vector<Word>().swap(heap);
+        if (spare.size() > retained) std::vector<Word>().swap(spare);
+        if (stack.size() > retained) std::vector<Word>().swap(stack);
+        if (code.capacity() > retained) std::vector<Word>().swap(code);
+        if (glob.capacity() > retained) std::vector<Word>().swap(glob);
+        if (memo.capacity() > retained) std::vector<Word>().swap(memo);
+        heap.swap(pool.heap); spare.swap(pool.spare); stack.swap(pool.stack);
+        code.swap(pool.code); glob.swap(pool.glob); memo.swap(pool.memo);
+    }
+    Machine(Machine const &) = delete;
+
+    unsigned add_global(Word kind, Word a, Word b, Word c, expr const & source, bool constant) {
+        unsigned g = sources.size();
+        if (g >= (1u << 26)) throw Unsupported();
+        glob.insert(glob.end(), {kind, a, b, c});
+        sources.push_back(source);
+        named.push_back(constant);
+        return g;
+    }
+
+    // Constants.
+    static expr const & codomain(expr const & t) {
+        expr const * p = &t;
+        while (is_pi(*p) || is_mdata(*p)) p = is_pi(*p) ? &binding_body(*p) : &mdata_expr(*p);
+        return *p;
+    }
+    bool is_prop_valued(name const & n) {
+        auto it = prop_valued.find(n);
+        if (it != prop_valued.end()) return it->second;
+        bool r = false;
+        if (auto info = env.find(n)) {
+            expr const & c = codomain(info->get_type());
+            r = is_sort(c) && is_zero(sort_level(c));
+        }
+        prop_valued.emplace(n, r);
+        return r;
+    }
+    // Arguments that are types, type families or proofs cannot influence the
+    // value. If one is demanded anyway, for instance by Acc.rec, the run declines.
+    std::vector<bool> irrelevant(expr const & type) {
+        std::vector<bool> r;
+        std::vector<expr const *> context;
+        for (expr const * t = &type; is_pi(*t); t = &binding_body(*t)) {
+            expr const & domain = binding_domain(*t);
+            unsigned depth = 0;
+            expr const * c = &domain;
+            while (is_pi(*c)) { ++depth; c = &binding_body(*c); }
+            bool erase = is_sort(*c);
+            expr const & h = get_app_fn(*c);
+            if (is_constant(h)) erase = is_prop_valued(const_name(h));
+            else if (is_bvar(h) && bvar_idx(h).is_small()) {
+                size_t i = bvar_idx(h).get_small_value();
+                if (i >= depth && i - depth < context.size()) {
+                    expr const & s = codomain(*context[context.size() - 1 - (i - depth)]);
+                    erase = is_sort(s) && is_zero(sort_level(s));
+                }
+            }
+            r.push_back(erase);
+            context.push_back(&domain);
+        }
+        return r;
+    }
+    // Small definitions are translated in place. Which ones does not affect
+    // the result, only the shape and size of the code.
+    bool small(expr const & e, unsigned & budget, bool recursion) {
+        if (budget == 0) return false;
+        --budget;
+        switch (e.kind()) {
+        case expr_kind::Const: {
+            if (recursion) return true;
+            name const & n = const_name(e);
+            if (n.is_string() && n.get_string() == "brecOn") return false;
+            auto info = env.find(n);
+            // Casts are resolved where their types are known.
+            return !info || !info->is_recursor() || info->to_recursor_val().is_k();
+        }
+        case expr_kind::App: return small(app_fn(e), budget, recursion) && small(app_arg(e), budget, recursion);
+        case expr_kind::Lambda: return small(binding_body(e), budget, recursion);
+        case expr_kind::Let: return small(let_value(e), budget, recursion) && small(let_body(e), budget, recursion);
+        case expr_kind::MData: return small(mdata_expr(e), budget, recursion);
+        case expr_kind::Proj: return small(proj_expr(e), budget, recursion);
+        default: return true;
+        }
+    }
+    static unsigned lambdas(expr const & e) {
+        unsigned n = 0;
+        for (expr const * p = &e; is_lambda(*p) && n < 200; p = &binding_body(*p)) ++n;
+        return n;
+    }
+    std::unique_ptr<Recursor> recursor(recursor_val const & v) {
+        std::unique_ptr<Recursor> r(new Recursor());
+        r->params = v.get_nparams(); r->motives = v.get_nmotives(); r->minors = v.get_nminors();
+        r->indices = v.get_nindices(); r->major = v.get_major_idx(); r->k = v.is_k();
+        name const & induct = v.get_major_induct();
+        r->nat = induct == name("Nat");
+        r->equality = induct == name("Eq") && r->k && r->params == 2 && r->motives == 1 && r->minors == 1 && r->indices == 1;
+        if (r->major > 200) return nullptr;
+        for (recursor_rule const & rule : v.get_rules()) {
+            auto c = env.find(rule.get_cnstr());
+            if (!c || !c->is_constructor() || c->to_constructor_val().get_cidx() != r->rules.size()) return nullptr;
+            unsigned fields = rule.get_nfields();
+            if (fields > 100) return nullptr;
+            expr const * body = &rule.get_rhs();
+            for (unsigned i = 0; i < r->params + r->motives + r->minors + fields; ++i) {
+                if (!is_lambda(*body)) return nullptr;
+                body = &binding_body(*body);
+            }
+            unsigned n = get_app_num_args(*body);
+            // fun params motives minors fields => minor fields recursive_results
+            expr const & h = get_app_fn(*body);
+            if (n < fields || !is_bvar(h) || !bvar_idx(h).is_small()) return nullptr;
+            size_t i = bvar_idx(h).get_small_value();
+            if (i < fields || i - fields >= r->minors) return nullptr;
+            r->rules.push_back({fields, n - fields, static_cast<unsigned>(r->minors - 1 - (i - fields)), rule.get_rhs()});
+        }
+        if (r->nat && r->rules.size() != 2) return nullptr;
+        return r;
+    }
+    Constant_ const & constant(name const & n) {
+        auto it = constants.find(n);
+        if (it != constants.end()) return it->second;
+        Constant_ c;
+        auto info = env.find(n);
+        if (info && !info->is_unsafe()) {
+            c.op = nat_op(n);
+            c.erase = irrelevant(info->get_type());
+            if (info->is_definition()) {
+                if (info->to_definition_val().get_safety() == definition_safety::safe) {
+                    c.kind = Constant_::Definition;
+                    c.value = info->to_definition_val().get_value();
+                    c.arity = lambdas(c.value);
+                    bool abbreviation = info->get_hints().is_abbrev();
+                    unsigned budget = abbreviation ? 300 : 40;
+                    c.inlined = small(c.value, budget, abbreviation);
+                }
+            } else if (info->is_constructor()) {
+                constructor_val v = info->to_constructor_val();
+                c.params = v.get_nparams(); c.fields = v.get_nfields(); c.index = v.get_cidx();
+                c.arity = c.params + c.fields;
+                if (c.arity <= 200) c.kind = Constant_::Ctor;
+            } else if (info->is_recursor()) {
+                c.rec = recursor(info->to_recursor_val());
+                if (c.rec) { c.kind = Constant_::Rec; c.arity = c.rec->major + 1; }
+            } else if (env.is_quot_initialized() && n == name{"Quot", "mk"}) {
+                c.kind = Constant_::Ctor; c.params = 2; c.fields = 1; c.arity = 3;
+            } else if (env.is_quot_initialized() && n == name{"Quot", "lift"}) {
+                c.kind = Constant_::Lift; c.arity = 6;
+            }
+        }
+        return constants.emplace(n, std::move(c)).first->second;
+    }
+    unsigned global(name const & n) {
+        auto it = names.find(n);
+        if (it != names.end()) return it->second;
+        Constant_ const & c = constant(n);
+        unsigned g;
+        expr e = mk_constant(n);
+        if (c.op != None) g = add_global(Pending, 0, 0, 0, e, true);
+        else if (c.kind == Constant_::Ctor && c.arity == 0) g = add_global(Nullary, c.index, 0, 0, e, true);
+        else if (c.kind == Constant_::Ctor) {
+            g = add_global(Constructor, c.index, c.arity, c.params, e, true);
+            add_global(c.fields == 0 ? Nullary : Unavailable, c.index, 0, 0, expr(), false);
+        } else g = add_global(c.kind == Constant_::Other ? Unavailable : Pending, 0, 0, 0, e, true);
+        names.emplace(n, g);
+        return g;
+    }
+    unsigned global(expr const & e) {
+        if (is_constant(e)) return global(const_name(e));
+        auto it = terms.find(e);
+        if (it != terms.end()) return it->second;
+        unsigned g = add_global(Pending, 0, 0, 0, e, false);
+        terms.emplace(e, g);
+        return g;
+    }
+    Word literal(expr const & e) {
+        if (!is_nat_lit(e)) return erased; // String
+        nat const & n = lit_value(e).get_nat();
+        if (n.is_small()) return immediate(n.get_small_value());
+        for (auto const & l : literals) if (is_eqp(l.first, e)) return l.second;
+        size_t at = code.size();
+        size_t len = nat_size_in_bytes(n) / sizeof(Word);
+        code.push_back(len);
+        code.resize(at + 1 + len);
+        export_limbs(n, code.data() + at + 1, len);
+        Word w = (static_cast<Word>(at) << 3) | 6;
+        if (literals.size() < 256) literals.push_back({e, w});
+        return w;
+    }
+    static void export_limbs(nat const & n, Word * out, size_t len) {
+        static_assert(GMP_NUMB_BITS == 64 && sizeof(mp_limb_t) == sizeof(Word));
+        mpz_t tmp;
+        mpz_init(tmp);
+        n.get_big_value().set(tmp);
+        size_t count = 0;
+        if (mpz_size(tmp) == len) mpz_export(out, &count, -1, sizeof(Word), 0, 0, tmp);
+        mpz_clear(tmp);
+        if (count != len) throw Unsupported();
+    }
+
+    bool is_nat(Word w) const {
+        return (w & 1) || (w & 7) == 6 || ((w & 7) == 0 && ((heap[w >> 3] & 15) == 6 || (heap[w >> 3] & 15) == 10));
+    }
+    struct Limbs { Word small; Word const * data; size_t size; };
+    // The pointers refer to `small`, the literal pool or the heap.
+    void limbs(Word w, Limbs & l) const {
+        l.small = w >> 1;
+        if (w & 1) { l.data = &l.small; l.size = l.small != 0; return; }
+        if ((w & 7) == 0 && (heap[w >> 3] & 15) == 10) {
+            l.data = arena.data + heap[(w >> 3) + 1];
+            l.size = heap[(w >> 3) + 2];
+            return;
+        }
+        l.data = (w & 7) == 6 ? code.data() + (w >> 3) : heap.data() + (w >> 3);
+        l.size = (w & 7) == 6 ? *l.data : *l.data >> 32;
+        ++l.data;
+    }
+    nat number(Word w) const {
+        if (w & 1) return nat::of_size_t(w >> 1);
+        Limbs l;
+        limbs(w, l);
+        mpz_t tmp;
+        mpz_init(tmp);
+        mpz_import(tmp, l.size, -1, sizeof(Word), 0, 0, l.data);
+        nat r{mpz(tmp)};
+        mpz_clear(tmp);
+        return r;
+    }
+    // Finish an OP instruction whose operands are too long for Blood's own
+    // loops. The limits are the kernel's. Exceeding one declines, and the
+    // ordinary path then reports the error.
+    bool large_operation() {
+        static_assert(GMP_NUMB_BITS == 64 && sizeof(mp_limb_t) == sizeof(Word));
+        count(stats.host_ops, 1);
+        int op = st[10];
+        auto operand = [&](size_t i) {
+            Word w = code[st[1] + i];
+            return (w & 7) == 4 ? regs[w >> 3] : w;
+        };
+        Limbs x, y;
+        limbs(operand(3), x);
+        limbs(operand(4), y);
+        size_t need, max = g_nat_max_size / sizeof(Word);
+        size_t shift = 0;
+        nat other;
+        switch (op) {
+        case Add: case Lor: case Xor: need = std::max(x.size, y.size) + 1; break;
+        case Sub: case Div: case Mod: need = x.size + 1; break;
+        case Mul: need = x.size + y.size; break;
+        case Land: need = std::min(x.size, y.size); break;
+        case Shr: case Shl:
+            if (!x.size || (op == Shr && (y.size > 1 || (y.size && *y.data / 64 >= x.size)))) { st[7] = immediate(0); return true; }
+            if (y.size > 1 || (y.size && *y.data > UINT_MAX)) return false; // Lean refuses this shift
+            shift = y.size ? *y.data : 0;
+            need = op == Shl ? x.size + shift / 64 + 1 : x.size;
+            break;
+        case Pow: case Gcd: {
+            nat a = number(operand(3)), b = number(operand(4));
+            if (op == Pow) {
+                if (b > nat(UINT_MAX)) return false;
+                size_t k = b.get_small_value();
+                if (a > nat(1) && k && nat_size_in_bytes(a) > g_nat_max_size / k) return false;
+                other = nat(nat_pow(a.raw(), b.raw()));
+            } else other = nat(nat_gcd(a.raw(), b.raw()));
+            if (other.is_small()) { st[7] = immediate(other.get_small_value()); return true; }
+            need = nat_size_in_bytes(other) / sizeof(Word);
+            break;
+        }
+        default: return false;
+        }
+        if (need > max + 2) return false;
+        st[6] += op == Mul || op == Div || op == Mod || op == Gcd ? need / 4 + std::min<size_t>(64, std::min(x.size, y.size)) * need / 16 : need / 4;
+        size_t space = need >= Arena::wide ? Arena::wide + 1 : need + 2, offset = Arena::none;
+        if (st[4] + space > heap.size() || need > arena.budget) {
+            st[11] = space;
+            if (!collect()) return false;
+            limbs(operand(3), x);
+            limbs(operand(4), y);
+        }
+        Word * out = heap.data() + st[4] + 1;
+        if (need >= Arena::wide) {
+            offset = arena.allocate(need);
+            if (offset == Arena::none) return false;
+            out = arena.data + offset;
+        }
+        size_t n = 0;
+        auto widen = [&](Limbs const & l, size_t from) { std::copy(l.data + from, l.data + l.size, out + from); };
+        Limbs const & a = x.size >= y.size ? x : y;
+        Limbs const & b = x.size >= y.size ? y : x;
+        switch (op) {
+        case Add:
+            n = a.size;
+            if (b.size) out[n] = mpn_add(out, a.data, a.size, b.data, b.size); else { widen(a, 0); out[n] = 0; }
+            ++n; break;
+        case Sub: {
+            bool less = x.size < y.size || (x.size == y.size && x.size && mpn_cmp(x.data, y.data, x.size) < 0);
+            if (less) break;
+            n = x.size;
+            if (y.size) mpn_sub(out, x.data, x.size, y.data, y.size); else widen(x, 0);
+            break;
+        }
+        case Mul: if (b.size) { n = need; mpn_mul(out, a.data, a.size, b.data, b.size); } break;
+        case Div: case Mod: {
+            if (!y.size) { if (op == Mod) { n = x.size; widen(x, 0); } break; }
+            if (x.size < y.size) { if (op == Mod) { n = x.size; widen(x, 0); } break; }
+            std::vector<Word> rest(op == Div ? y.size : x.size - y.size + 1);
+            if (op == Div) { n = x.size - y.size + 1; mpn_tdiv_qr(out, rest.data(), 0, x.data, x.size, y.data, y.size); }
+            else { n = y.size; mpn_tdiv_qr(rest.data(), out, 0, x.data, x.size, y.data, y.size); }
+            break;
+        }
+        case Land: n = b.size; if (n) mpn_and_n(out, a.data, b.data, n); break;
+        case Lor: case Xor:
+            n = a.size;
+            if (b.size) { if (op == Lor) mpn_ior_n(out, a.data, b.data, b.size); else mpn_xor_n(out, a.data, b.data, b.size); }
+            widen(a, b.size);
+            break;
+        case Shl: {
+            if (!x.size) break;
+            size_t words = shift / 64, bits = shift % 64;
+            n = need;
+            if (bits) out[words + x.size] = mpn_lshift(out + words, x.data, x.size, bits);
+            else { std::copy(x.data, x.data + x.size, out + words); out[words + x.size] = 0; }
+            std::fill(out, out + words, 0);
+            break;
+        }
+        case Shr: {
+            size_t words = shift / 64, bits = shift % 64;
+            if (words >= x.size) break;
+            n = x.size - words;
+            if (bits) mpn_rshift(out, x.data + words, n, bits); else std::copy(x.data + words, x.data + x.size, out);
+            break;
+        }
+        default: n = need; export_limbs(other, out, n); break;
+        }
+        while (n && !out[n - 1]) --n;
+        if (n > max) return false;
+        if (n == 0) st[7] = immediate(0);
+        else if (n == 1 && out[0] < (1ULL << 63)) st[7] = immediate(out[0]);
+        else {
+            Word * object = heap.data() + st[4];
+            st[7] = st[4] << 3;
+            if (n >= Arena::wide) {
+                arena.commit(st[4], offset, n);
+                object[0] = 10 | (2ULL << 32);
+                object[1] = offset;
+                object[2] = n;
+                st[4] += 3;
+            } else {
+                if (offset != Arena::none) std::copy(out, out + n, object + 1);
+                object[0] = 6 | (static_cast<Word>(n) << 32);
+                st[4] += n + 1;
+            }
+        }
+        return true;
+    }
+
+    void compile(unsigned g) {
+        expr e = sources.at(g);
+        unsigned arity = 0;
+        Word address = 0;
+        size_t before = code.size();
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            Compiler c(*this);
+            if (attempt) { c.inlines = 0; c.fuel = 400000; }
+            try {
+                if (named[g]) {
+                    Constant_ const & info = constant(const_name(e));
+                    address = info.op != None || info.kind != Constant_::Definition
+                        ? c.wrapper(const_name(e), info, arity) : c.compile(info.value, arity);
+                } else address = c.compile(e, arity);
+                break;
+            } catch (Unsupported &) {
+                address = 0;
+                if (debug) std::cerr << "machine: cannot compile " << e << "\n";
+            }
+        }
+        count(stats.units, 1);
+        count(stats.code_words, code.size() - before);
+        Word * p = glob.data() + 4 * static_cast<size_t>(g);
+        if (!address || code.size() > (1u << 27)) p[0] = Unavailable;
+        else if (arity) { p[0] = Function; p[1] = address; p[2] = arity; }
+        else { p[0] = Constant; p[1] = p[3] = address; }
+    }
+
+    Word const * wide() const { static const Word nothing = 0; return arena.data ? arena.data : &nothing; }
+    bool collect() {
+        size_t used = st[4], need = st[11];
+        // Shared results must not dominate memory.
+        size_t weight = kept + arena.live / 4;
+        st[14] = weight > (1u << 24) ? 2 : weight > (1u << 21) ? 1 : 0;
+        if (spare.size() < heap.size()) spare.resize(heap.size());
+        Word live = blooded_collect(code.data(), code.size(), glob.data(), glob.size(), heap.data(), heap.size(),
+            spare.data(), spare.size(), stack.data(), stack.size(), regs.data(), regs.size(), st, 16, memo.data(), memo.size(), wide(), arena.top);
+        if (blood_last_trap_code() || !live) {
+            if (debug) std::cerr << "machine: collection failed: " << blood_last_trap_msg() << "\n";
+            return false;
+        }
+        if (!arena.blocks.empty()) arena.sweep(heap.data());
+        heap.swap(spare);
+        count(stats.collections, 1);
+        count(stats.copied_words, live);
+        kept = live;
+        if (blooded::profile) {
+            unsigned long seen = stats.peak_words.load();
+            while (seen < used && !stats.peak_words.compare_exchange_weak(seen, used)) {}
+        }
+        size_t size = heap.size();
+        while (live + need > size / 4) size *= 2;
+        if (size > heap.size()) {
+            if (size > max_heap) {
+                size = max_heap;
+                if (live + need + 1 > size) return false;
+            }
+            if (size > heap.size()) heap.resize(size);
+        }
+        return true;
+    }
+
+    void clear_memo() { std::fill(memo.begin(), memo.end(), 0); }
+    // Every entry of a larger table comes from the old set with the same hash.
+    void grow_memo() {
+        size_t entries = memo.size() - memo_sites;
+        st[13] = 0;
+        if (entries >= max_memo) return;
+        std::vector<Word> next(memo_sites + 4 * entries, 0);
+        std::copy(memo.begin(), memo.begin() + memo_sites, next.begin());
+        for (size_t i = memo_sites; i < memo.size(); i += 4) {
+            if (!memo[i]) continue;
+            size_t at = memo_sites + ((memo[i] >> 2) % (4 * entries / 8)) * 8;
+            if (next[at]) at += 4;
+            std::copy(memo.begin() + i, memo.begin() + i + 4, next.begin() + at);
+        }
+        memo.swap(next);
+    }
+    // Forget all values. Suspensions in evaluated constants may have been
+    // interrupted, so none of them can be reused.
+    void forget() {
+        st[3] = 0; st[4] = 1; st[5] = 0; st[13] = 0;
+        if (!arena.blocks.empty()) arena.clear();
+        clear_memo();
+        for (size_t g = 0; g < glob.size(); g += 4)
+            if (glob[g] == Evaluated || glob[g] == Busy) { glob[g] = Constant; glob[g + 1] = glob[g + 3]; }
+    }
+
+    optional<expr> result() {
+        Word v = st[2];
+        if (is_nat(v)) return some_expr(mk_lit(lean::literal(number(v))));
+        if ((v & 7) != 2) return none_expr();
+        size_t g = v >> 3;
+        if (glob[4 * g] != Nullary || !named[g]) return none_expr();
+        auto info = env.find(const_name(sources[g]));
+        if (!info || length(info->get_lparams()) != 0) return none_expr();
+        return some_expr(sources[g]);
+    }
+
+    optional<expr> run(expr const & e) {
+        if (credit <= 0) return none_expr();
+        if (!blooded::ready()) { count(stats.traps); return none_expr(); }
+        Word begin = st[6], charged = begin;
+        optional<expr> r;
+        unsigned g;
+        try { g = global(e); } catch (Unsupported &) { return none_expr(); }
+        char const * reason = "unsupported";
+        struct Restore { // also on interruption
+            Machine & m; bool ok = false;
+            ~Restore() { if (!ok) m.forget(); }
+        } restore{*this};
+        st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0;
+        while (true) {
+            check_system("blooded: machine", true);
+            if (st[13] > (memo.size() - memo_sites) / 8 && !memo.empty()) grow_memo();
+            Word status = blooded_run(code.data(), code.size(), glob.data(), glob.size(), heap.data(), heap.size(),
+                stack.data(), stack.size(), regs.data(), regs.size(), st, 16, memo.data(), memo.size(), wide(), arena.top, chunk);
+            if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); break; }
+            if (status == 1) { r = result(); if (!r) reason = "result is not a literal"; break; }
+            // One heartbeat for 16 instructions. Lean charges at least one per reduction.
+            if (get_max_heartbeat()) for (; charged + 16 <= st[6]; charged += 16) inc_heartbeat();
+            if (st[6] - begin > max_time) { reason = "step limit"; break; }
+            if (status == 2) continue;
+            if (status == 3) {
+                compile(st[7]);
+                if (sites && memo.empty()) memo.resize(memo_sites + first_memo);
+                st[6] += 256;
+            } else if (status == 4) {
+                st[6] += st[4] / 8;
+                if (!collect()) { reason = "heap limit"; break; }
+            } else if (status == 5) {
+                if (stack.size() >= max_stack) { reason = "stack limit"; break; }
+                stack.resize(stack.size() * 2);
+            } else if (status == 6) {
+                if (!large_operation()) { reason = "large operation"; break; }
+            } else {
+                if (debug) std::cerr << "machine: stuck at mode=" << st[0] << " pc=" << st[1] << "\n";
+                break;
+            }
+        }
+        long spent = st[6] - begin;
+        count(stats.steps, spent);
+        if (r) restore.ok = true;
+        else {
+            credit -= spent + 1000;
+            count(stats.declined, 1);
+            if (debug) std::cerr << "machine: declined (" << reason << ") " << e << "\n";
+        }
+        return r;
+    }
+};
+
+#include "translate.inc"
+
+// Machines are keyed by the type checker state that owns the caches, and die
+// with it, so an address can never refer to a stale environment.
+static thread_local std::vector<std::pair<void *, std::unique_ptr<Machine>>> machines;
+static thread_local unsigned disabled = 0;
+struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
+
+static void release(void * key) {
+    for (size_t i = machines.size(); i-- > 0;)
+        if (machines[i].first == key) machines.erase(machines.begin() + i);
+}
+
+static bool closed(expr const & e) {
+    return !has_loose_bvars(e) && !has_fvar(e) && !has_mvar(e);
+}
+
+static bool is_atom(expr const & e) {
+    return is_nat_lit_ext(e) || is_constant(e, *g_bool_true) || is_constant(e, *bool_false);
+}
+static bool same_atom(expr const & a, expr const & b) {
+    if (is_nat_lit_ext(a) && is_nat_lit_ext(b)) return get_nat_val(a) == get_nat_val(b);
+    return a == b;
+}
+// Numerals and constructors gain nothing from a separate evaluator.
+static bool is_computation(expr const & e) {
+    if (is_app(e)) return !is_constant(get_app_fn(e), *of_nat);
+    return (is_constant(e) || is_proj(e) || is_let(e)) && !is_atom(e);
+}
+static bool arithmetic(expr const & e, unsigned nargs) {
+    if (nargs < 1 || nargs > 2 || !closed(e)) return false;
+    expr const & f = get_app_fn(e);
+    if (!is_constant(f) || nat_op(const_name(f)) == None) return false;
+    return is_computation(app_arg(e)) || (nargs == 2 && is_computation(app_arg(app_fn(e))));
+}
+
+// Evaluate a closed term of type Nat or Bool. In shadow mode the caller's
+// original computation decides, and only disagreements are reported.
+template<typename F>
+static optional<expr> evaluate(environment const & env, void * key, expr const & e, F const & original) {
+    if (disabled || blooded::mode == blooded::Mode::original || !closed(e)) return none_expr();
+    Machine * m = nullptr;
+    for (auto & entry : machines) if (entry.first == key) m = entry.second.get();
+    if (!m) {
+        machines.emplace_back(key, std::unique_ptr<Machine>(new Machine(env)));
+        m = machines.back().second.get();
+    }
+    auto r = m->run(e);
+    if (!r) return r;
+    if (blooded::mode == blooded::Mode::blood) {
+        count(stats.delegated, 1);
+        return r;
+    }
+    Disable guard;
+    expr trusted = original();
+    count(stats.compared, 1);
+    bool same = same_atom(trusted, *r);
+    if (!same) {
+        count(stats.mismatches);
+        std::cerr << "blooded mismatch in abstract machine: " << e << "\n  machine: " << *r << "\n  kernel: " << trusted << "\n";
+    }
+    return some_expr(trusted);
+}
+} // namespace machine

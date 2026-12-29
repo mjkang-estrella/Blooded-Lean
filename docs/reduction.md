@@ -1,79 +1,69 @@
-# Reduction inside Lean
+# The abstract machine
 
-The extra paths run at a weak-head normalization cache miss. The adapter
-passes a borrowed buffer of integer instructions to Blood and keeps Lean
-objects in C++. These paths run only in shadow and blood modes.
+Proofs by `decide +kernel`, `rfl` or reflection ask the kernel to evaluate a
+closed term of type `Nat` or `Bool`. Lean does this by rewriting expressions:
+every beta step, unfolding and recursor step instantiates and hashes new terms.
+In `blood` mode such a term is translated to a small instruction set once and
+then evaluated by a lazy abstract machine written in Blood.
 
-## Natural number recursion
+## Which terms it takes
 
-For a closed, fully applied `Nat.rec.{1}` with constant Nat motive, the bridge
-checks the recursor, constructor order, binder domains and arity. It accepts
-a literal seed and count, and a step built from the index, accumulator,
-numerals, successor and supported binary operations. Lean checks definitional
-equality of overloaded arithmetic functions against their Nat primitives.
-The compiler does not assume that a user-selected addition instance adds.
+The [patch](../patches/lean-4.33.1.patch) calls the machine in two places.
 
-A postfix program holds at most 64 instructions. The interpreter processes
-up to 256 iterations per call with the absolute starting index and the
-previous chunk's result. Indices run from zero to count minus one. The
-bridge checks interruption and charges heartbeat work between chunks.
-The count must be in 8–65,536 and no greater than a configured positive
-recursion depth limit. The executor declines intermediates outside 31 bits.
-A decline restarts Lean on the original expression, including any earlier
-successful chunks.
+- `is_def_eq_core` compares a closed computation with a Nat literal,
+  `Bool.true` or `Bool.false`. This covers `decide +kernel`.
+- `reduce_nat` meets a closed application of a primitive Nat operation.
 
-## Repeated computation over a fixed list
+Any type may occur inside the computation: lists, structures, functions,
+subtypes, mutual and nested inductive types, quotients. The final value must be
+a Nat literal or a constructor without arguments of a type without parameters.
+Otherwise the machine declines and Lean's own reduction runs.
 
-The second path targets definitions of the form `f x table` whose body
-uses `List.brecOn`, where the input has type Nat and the table is a closed
-definition. In a fresh Lean checker, a symbolic local takes the place of
-the varying input. The checker unfolds the actual recursive definition and
-eliminates constructors and projections. Compilation succeeds only if that
-leaves an arithmetic expression over literals and the symbolic input.
-Neither the name of the theorem nor particular weights are built in.
+## From expressions to code
 
-The cache holds at most 16 entries per type checker invocation, keyed by
-the function and table expressions. A declined compilation is cached too.
-The compiler is bounded by 4,096 visits, 256 levels and 2,048 output words.
-A right-first traversal limits stack demand on right-associated sums.
-Blood pops the left operand first. Every value must fit below 2⁶², and
-multiplication is checked before it runs. A decline applies to that input
-only. The checker returns to the original computation if the code cannot
-be used. No compiled program persists across declarations.
+The [compiler](../bridge/translate.inc) works on demand, one constant or closed
+subterm at a time.
 
-## Diagnostics
+- Beta, let, projection and matches on known constructors disappear during
+  translation. Small definitions are inlined.
+- A recursor becomes a local recursive function over its major premise.
+  Lambdas shared by all step functions become extra parameters. A fold with an
+  accumulator is a loop without closures.
+- Lean compiles structural recursion to a recursor that returns the value
+  together with a table of all earlier values. If only the direct predecessors
+  are used, the compiler loops over the value alone.
+- Types and proofs are erased. A term that needs one after all, such as a
+  recursion on an accessibility proof, reaches an erased word and declines.
+- `Eq.rec` is a no-op if both sides are the same term, or if both evaluate to
+  the same literal or constructor. Lean's rule K has the same condition up to
+  its more general conversion test. Everything else declines.
+- `(x >>> k) &&& m` reads a few bits without building the shifted number.
+  Products and powers under `% m` are reduced early. The exponent bound keeps
+  the exact value below Lean's size limit for numerals.
 
-Use `BLOODED_PROFILE=1` for the operation and routing counts. The fold
-counters track completed folds, their iteration count and declines.
-`plans` counts compiled list programs, while `eval_compared` and
-`eval_delegated` count their uses. A plan can serve many calls.
+## Evaluation
 
-Use `BLOODED_TRACE=1` to measure six nested C++ sections. Times are charged
-to the innermost instrumented section on each thread. `core` includes
-substitution and weak-head normalization bookkeeping. `recursor` includes
-attempts that did not match. `iota` counts successful recursor or quotient
-reductions, `beta` counts lambda application groups, and `hits` combines
-the two normalization caches. Timing instrumentation adds overhead, especially
-for small operations. The benchmark runner strips both flags.
+The [machine](../kernel/machine.blood) is call-by-need like Lean's kernel. An
+argument is a suspension that is evaluated at most once. Values are tagged
+words. Naturals below 2⁶³ need no allocation. The heap holds suspensions,
+closures and constructors, and a copying collector in Blood reclaims it.
+Recursion depth is limited by an explicit stack instead of the native one.
 
-The two bytecode formats share opcode numbering but use different stack
-order and bounds. The two C entry points are not interchangeable. See
-[trust limitations](trust.md) before using the experimental kernel.
+Blood computes with numbers of up to 48 digits of 64 bits itself. Longer
+operands go to GMP through the [bridge](../bridge/machine.inc), which writes
+results of 256 digits or more to an area that the collector never moves.
 
-## Masked shifts
+Lean caches the normal form of every closed term, and proofs depend on it.
+Without sharing, a naive Fibonacci function takes exponential time. The machine
+keeps a table of earlier calls. Call sites that never hit stop using it, cheap
+calls are not recorded, and entries without hits are dropped first when memory
+grows.
 
-On a closed `Nat.land (Nat.shiftRight x k) m` the kernel still reduces the
-three operands. When `x` is large, `k` fits in an unsigned 32-bit count and
-`m` is an immediate, [Blood](../kernel/packed.blood) extracts the selected
-bits from at most two words. This avoids building a large shifted Nat and
-keeping it alive in the normalization cache. Only the exact kernel primitives
-match. A decline uses the ordinary reduction, as does shadow mode after
-comparison. The result must be a subset of the mask.
+## Limits
 
-The [bridge](../bridge/packed.inc) copies digits in least-significant-word
-order using GMP export. Each check owns up to 32 entries with at most 512 KiB
-of digits per entry and 2 MiB in total. The cache keeps owning Nat references
-and uses pointer identity. No references survive the check. In the initial
-[isolated comparison](../benchmarks/results/2026-12-29-packed-extract.jsonl),
-the Packed example saved about 80 MiB of median peak RSS. The wall-time
-improvement was smaller and inconsistent across pairs.
+A run returns to C++ after at most 65,536 instructions to check for
+cancellation, stack space and heartbeats. Sixteen instructions cost one
+heartbeat. The heap is limited to 512 MiB per type checker plus the numbers in
+the separate area. Exceeding a limit declines. The kernel then
+starts from the original term. A checker that wasted too much work on declined
+terms stops using the machine.

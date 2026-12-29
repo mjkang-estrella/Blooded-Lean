@@ -12,12 +12,25 @@ Leave the variable unset for timings. The added atomics affect the hot path.
 - `checks` and `check_ns` count calls to `type_checker::check` and sum their
   inclusive elapsed nanoseconds across threads. This excludes work outside
   those calls and may overlap other checks. It does not measure time in Blood.
-- `eligible` counts small operands at the nine instrumented operations.
-- `compared` counts shadow comparisons. `delegated` counts results consumed
-  in blood mode. `mismatches` counts disagreements in shadow mode.
-- `fallback` includes larger arguments and runtime failures at these nine
-  operations. `traps` includes registration errors, declined calls, malformed
-  return values and reported traps. Other Lean operations are outside the counts.
+- `delegated` counts terms whose value came from the machine in blood mode.
+  `compared` and `mismatches` count comparisons and disagreements in shadow mode.
+- `declined` counts terms returned to Lean. `traps` counts runtime errors in
+  Blood and results that the bridge could not interpret. The second
+  should always be zero.
+- `steps` counts instructions. `host_ops` counts operations on long numbers
+  sent to GMP. `units` and `code_words` describe the translated code.
+- `collections`, `copied_words` and `heap_peak_words` describe the heap. The peak
+  is the largest heap of one type checker in 8-byte words.
+
+`BLOODED_DEBUG=1` prints the reason for each declined term.
+
+## Earlier versions
+
+The sections on the A038098 prefix, scalar operations, recursive reductions, the
+compact cache and separate builds up to `d96c526` were measured with specialized
+paths for single operations, Nat.rec folds, weighted lists and packed digits.
+Commit `1459aa2` is the baseline for newer measurements. The abstract machine
+replaced all of these paths, so their counters no longer exist.
 
 ## A038098 proof prefix
 
@@ -180,9 +193,7 @@ scripts/compare.py benchmarks/Packed.lean --candidate .build/blooded-lean --trac
 The second command uses a single executable with and without `BLOODED_TRACE`.
 The `outer_find` and `core_find` sections measure the two normalization
 cache lookups, including the compact table if enabled. `power` measures
-Nat exponentiation after normalizing both operands. `wide_shifts` counts
-right shifts of non-immediate Nats and `shift_bytes` sums the runtime's
-size estimates of their results. This sum does not measure peak memory.
+Nat exponentiation after normalizing both operands.
 
 Before optimizing these shifts, [four pairs](../benchmarks/results/2026-12-29-packed-trace.jsonl)
 on two cores showed median wall times of 0.633 s without tracing and 0.857 s
