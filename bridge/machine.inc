@@ -128,9 +128,10 @@ constexpr size_t retained = 1 << 20, state_words = 32;
 constexpr size_t memo_sites = 3 * 4096, first_memo = 4 << 12, max_memo = 4 << 18;
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38, cast_time = 1 << 24;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
-// Trials of Lean's reduction, see Machine::trial. It uses about 2.4 million
-// heartbeats per second, so they take 2% of the time each, and 4% together.
-constexpr double first_trial = 0.1, trial_heartbeats = 50000, last_trial = 80;
+// Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
+// far, in seconds of processor time, which makes 4% together.
+constexpr double first_trial = 0.1, last_trial = 80, trial_share = 0.02;
+constexpr double heartbeats_per_second = 2.4e6; // of Lean's reduction
 constexpr Word steps_per_node = 128;     // of translation, by time
 
 // Lean only exports a function that adds one heartbeat. A scope_heartbeat saves
@@ -154,6 +155,7 @@ static double processor_time() {
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
     return t.tv_sec + 1e-9 * t.tv_nsec;
 }
+static thread_local double deadline = 0; // of the current trial in processor time
 struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
 
 // The equations of Nat that the translation applies to variables. Lean computes
@@ -898,9 +900,14 @@ struct Machine {
 
     // Lean's own reduction with a small budget. It ends early on some programs
     // that take long here, for example if it recognizes more repeated calls.
-    // Fresh caches keep the memory of a failed trial from staying around.
-    optional<expr> trial(expr const & e, size_t budget) {
+    // Fresh caches keep the memory of a failed trial from staying around. Long
+    // numbers take more time than the heartbeats suggest.
+    optional<expr> trial(expr const & e, double seconds, std::optional<size_t> limit) {
         Disable guard;
+        flet<double> stop(deadline, processor_time() + seconds);
+        size_t budget = static_cast<size_t>(seconds * heartbeats_per_second);
+        if (limit) budget = std::min(budget, *limit);
+        if (!budget) return none_expr(); // would mean no limit
         scope_heartbeat used(0);
         scope_max_heartbeat most(budget);
         try {
@@ -944,8 +951,7 @@ struct Machine {
             if ((status == 2 || ++turns % 64 == 0) && next_trial <= last_trial) {
                 double spent = processor_time() - started;
                 if (spent > next_trial) {
-                    size_t budget = static_cast<size_t>(spent * trial_heartbeats);
-                    if (auto r = trial(e, limit ? std::min(budget, *limit) : budget)) return r;
+                    if (auto r = trial(e, spent * trial_share, limit)) return r;
                     next_trial = 2 * (processor_time() - started);
                 }
             }
@@ -1108,6 +1114,7 @@ static bool arithmetic(expr const & e, unsigned nargs) {
     if (nargs < 1 || nargs > 2) return false;
     expr const & f = get_app_fn(e);
     if (!is_constant(f) || !is_nil(const_levels(f)) || nat_op(const_name(f)) == None) return false;
+    if (deadline && processor_time() > deadline) throw exception("trial took too long");
     return is_computation(app_arg(e)) || (nargs == 2 && is_computation(app_arg(app_fn(e))));
 }
 
