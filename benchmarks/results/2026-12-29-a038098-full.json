@@ -1,0 +1,88 @@
+{
+  "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03",
+  "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e",
+  "binary_sha256": "18e31eb5e0ad6cb84b3d3a2fc5442dc8aeb05f69c1d84acf8d89b2ae0d3a48e5",
+  "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+  "kernel_commit": "1459aa2f08facb6f273b514b86955d6dc5f38771",
+  "formal_conjectures_commit": "9097e2f90e66d2f6244209cb1c07f7120d17ec53",
+  "lake_manifest_sha256": "c8ffc0d59f492007162fe54c68396e4b9f2f305fcf69210a7fbaf0b18fcd8cd9",
+  "mathlib_olean_sha256": "35ab1ec9b0fad25ed6f1f267d045812c90505d81472bcaafb6b93d0e05938ff7",
+  "source": "OeisA38098.conjecture1.R1.H3.lean",
+  "lines": 2747,
+  "target": "OMA.R_OeisA38098_conjecture1_R1.H3",
+  "date_utc": "2026-12-29",
+  "lean_version": "4.33.1",
+  "blood_version": "0.0.26",
+  "note": "One run per mode on a shared Linux host. Stock used GNU time. The other four runs overlapped one another and part of stock. Swap was observed. Audit used shadow with profiling and an appended #print axioms OMA.solution.",
+  "results": [
+    {
+      "mode": "stock",
+      "threads": 2,
+      "exit": 0,
+      "wall_s": 1611.71,
+      "user_s": 1552.72,
+      "system_s": 35.39,
+      "max_rss_kib": 14881244
+    },
+    {
+      "mode": "original",
+      "threads": 2,
+      "exit": 0,
+      "wall_s": 1585.837,
+      "user_s": 1546.299,
+      "system_s": 34.597,
+      "max_rss_kib": 13114476
+    },
+    {
+      "mode": "blood",
+      "threads": 2,
+      "exit": 0,
+      "wall_s": 1494.001,
+      "user_s": 1467.477,
+      "system_s": 22.664,
+      "max_rss_kib": 10639712
+    },
+    {
+      "mode": "compact",
+      "threads": 2,
+      "exit": 0,
+      "wall_s": 1106.764,
+      "user_s": 1091.408,
+      "system_s": 15.305,
+      "max_rss_kib": 9861388
+    },
+    {
+      "mode": "audit",
+      "threads": 2,
+      "exit": 0,
+      "wall_s": 1579.077,
+      "user_s": 1532.283,
+      "system_s": 43.529,
+      "max_rss_kib": 12871828,
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "profile": {
+        "checks": 3096,
+        "check_ns": 1215463032440,
+        "eligible": 38915535,
+        "delegated": 0,
+        "compared": 38915535,
+        "fallback": 77349818,
+        "traps": 0,
+        "mismatches": 0,
+        "fold_compared": 0,
+        "fold_delegated": 0,
+        "fold_steps": 0,
+        "fold_fallback": 35167,
+        "plans": 4,
+        "plan_declined": 0,
+        "eval_delegated": 0,
+        "eval_compared": 12800,
+        "eval_declined": 0
+      }
+    }
+  ]
+}

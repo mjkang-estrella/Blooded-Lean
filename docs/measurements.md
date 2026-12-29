@@ -19,6 +19,58 @@ Leave the variable unset for timings. The added atomics affect the hot path.
   operations. `traps` includes registration errors, declined calls, malformed
   return values and reported traps. Other Lean operations are outside the counts.
 
+## Complete A038098 H3 file
+
+The [full-file runner](../scripts/a038098.py) reads the verified
+`OeisA38098.conjecture1.R1.H3.lean` and its prebuilt formal-conjectures
+imports. It checks the source SHA-256 and replays all 2,747 lines through
+`OMA.solution : OMA.R_OeisA38098_conjecture1_R1.H3`. The other goals of
+the upstream reduction and the imported libraries are outside this run.
+No source or compiled output is written to the external checkout.
+
+```sh
+scripts/a038098.py "$PROOF" "$FC" --modes stock original blood compact audit
+```
+
+Each selected mode launches a fresh process once, including import time,
+with two Lean threads by default. There are no warmups. `stock` uses the
+official executable. `original` and `blood` share a binary and the standard
+cache. `compact` enables the smaller cache in blood mode. Wall seconds,
+user and system CPU seconds and peak RSS in KiB are reported for each
+process. Input hashes and results go to stdout as JSON lines. Lean
+diagnostics go to stderr. To test a pinned build, pass `--binary PATH`.
+
+The separate `audit` pass enables shadow comparisons and appends
+`#print axioms OMA.solution` to a private copy. The runner requires the
+expected three axioms, successful scalar and list comparisons, no traps
+and no mismatches. Its time includes extra checks and profiling. Use the
+unmodified stock run for the independent verdict.
+
+### Full-file results at `1459aa2`
+
+[All five runs](../benchmarks/results/2026-12-29-a038098-full.json) exited
+successfully. The shadow pass compared 38,915,535 scalar operations and
+12,800 evaluations of four compiled list programs. It reported zero
+mismatches and zero traps. The final theorem depended on `propext`,
+`Classical.choice` and `Quot.sound`. There were 77,349,818 scalar fallbacks
+and 35,167 declined folds, with no completed Blood folds. Counts describe
+the shadow pass, which follows Lean's reduction path.
+
+| Mode | Elapsed | Peak RSS (GiB) |
+| --- | ---: | ---: |
+| Official Lean | 26 min 51.7 s | 14.19 |
+| Same build, original reductions | 26 min 25.8 s | 12.51 |
+| Blood, standard cache | 24 min 54.0 s | 10.15 |
+| Blood, compact cache | 18 min 26.8 s | 9.40 |
+
+The official invocation used GNU time. The three timed modes of the same
+build started together. The audit ran alongside them and the official run
+overlapped their start. The machine was shared and some memory was swapped
+out. Each mode ran once. These results establish successful execution on
+this input. Resource contention, sharing of mapped pages and run order
+limit the timing and memory conclusions. For a fresh sequential comparison
+use the command above.
+
 ## A038098 proof prefix
 
 The local input includes lines 1–420 of the previously verified

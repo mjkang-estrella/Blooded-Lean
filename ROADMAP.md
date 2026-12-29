@@ -15,8 +15,10 @@
 - [x] Compare resident memory and anonymous PSS with optional compact caching.
 - [ ] Measure cache lookup time separately and isolate instrumentation overhead.
 - [ ] Test stricter heartbeat and depth limits and cancellation during active reductions.
-- [ ] Replay complete A038098, A256544 and Erdős–Moser proofs and an ordinary
-      Mathlib corpus on identical hardware, imports and thread settings.
+- [x] Replay the [complete A038098 H3 file](docs/measurements.md#complete-a038098-h3-file)
+      against its prebuilt imports.
+- [ ] Replay A256544, Erdős–Moser and an ordinary Mathlib corpus on identical
+      hardware, imports and thread settings.
 - [x] Test false recursive proofs, runtime error fallback and overloaded operators.
 - [ ] Keep default verification on the official toolchain. Investigate any
       disagreement before expanding coverage.
