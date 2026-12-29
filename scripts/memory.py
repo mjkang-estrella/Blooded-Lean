@@ -19,7 +19,11 @@ def measure(source, mode, threads, interval):
         env.pop(name, None)
     env["LEAN_PATH"] = os.pathsep.join(filter(None, [env.get("LEAN_PATH"), str(HOME / "lib/lean")]))
     exe = HOME / "bin/lean" if mode == "stock" else ROOT / ".build/blooded-lean"
-    env["BLOODED_KERNEL"] = mode
+    env.pop("BLOODED_CACHE", None)
+    if mode in ("standard", "compact"):
+        env.update(BLOODED_KERNEL="blood", BLOODED_CACHE=mode)
+    else:
+        env["BLOODED_KERNEL"] = mode
     peaks = {}
     samples = 0
     start = time.monotonic()
@@ -57,9 +61,13 @@ def main():
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--interval-ms", type=int, default=50)
-    parser.add_argument("--modes", nargs=2, default=["original", "blood"],
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--compare-cache", action="store_true", help="compare standard and compact caches in blood mode")
+    group.add_argument("--modes", nargs=2, default=["original", "blood"],
                         choices=["stock", "original", "shadow", "blood"])
     args = parser.parse_args()
+    if args.compare_cache:
+        args.modes = ["standard", "compact"]
     if min(args.pairs, args.threads, args.interval_ms) < 1 or len(set(args.modes)) != 2:
         parser.error("Use positive settings and two different modes")
     runs = []

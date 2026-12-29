@@ -14,11 +14,13 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("source", type=Path, nargs="?", default=root / "benchmarks/Arithmetic.lean")
 parser.add_argument("--pairs", type=int, default=6)
 parser.add_argument("--threads", type=int, default=2)
-parser.add_argument("--stock", action="store_true", help="include official dynamic Lean separately")
+group = parser.add_mutually_exclusive_group()
+group.add_argument("--compare-cache", action="store_true", help="compare standard and compact caches in blood mode")
+group.add_argument("--stock", action="store_true", help="include official dynamic Lean separately")
 args = parser.parse_args()
 if args.pairs < 1 or args.threads < 1:
     parser.error("positive --pairs and --threads required")
-modes = ["original", "blood"]
+modes = ["standard", "compact"] if args.compare_cache else ["original", "blood"]
 if args.stock:
     modes.append("stock")
 
@@ -27,7 +29,11 @@ def measure(mode):
     env = os.environ.copy()
     env.pop("BLOODED_PROFILE", None)
     env.pop("BLOODED_TRACE", None)
-    env["BLOODED_KERNEL"] = mode
+    env.pop("BLOODED_CACHE", None)
+    if mode in ("standard", "compact"):
+        env.update(BLOODED_KERNEL="blood", BLOODED_CACHE=mode)
+    else:
+        env["BLOODED_KERNEL"] = mode
     env["LEAN_PATH"] = os.pathsep.join(filter(None, [env.get("LEAN_PATH"), str(home / "lib/lean")]))
     exe = home / "bin/lean" if mode == "stock" else root / ".build/blooded-lean"
     cmd = [exe, f"-j{args.threads}", args.source]
@@ -45,4 +51,4 @@ for i in range(args.pairs):
     runs.append(times)
 medians = {m: statistics.median(r[m] for r in runs) for m in modes}
 print(json.dumps({"median_seconds": medians,
-                  "median_paired_speedup": statistics.median(r["original"] / r["blood"] for r in runs)}))
+                  "median_paired_speedup": statistics.median(r[modes[0]] / r[modes[1]] for r in runs)}))

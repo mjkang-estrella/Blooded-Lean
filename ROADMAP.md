@@ -12,6 +12,7 @@
 
 - [x] Measure normalization, recursor dispatch, unfolding and arithmetic time.
 - [x] Batch supported Nat.rec steps and reuse partially evaluated list programs.
+- [x] Compare resident memory and anonymous PSS with optional compact caching.
 - [ ] Measure cache lookup time separately and isolate instrumentation overhead.
 - [ ] Test stricter heartbeat and depth limits and cancellation during active reductions.
 - [ ] Replay complete A038098, A256544 and Erdős–Moser proofs and an ordinary

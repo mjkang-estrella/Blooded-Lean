@@ -42,6 +42,20 @@ Lake caches. The commands above only check source files. The wrapper does not
 install an elan toolchain or change the meaning of `lake build`. The version
 information in the binary identifies its upstream Lean base.
 
+### Optional memory saving
+
+Use `BLOODED_CACHE=compact` to limit retention of application reductions
+during a declaration check. This switch works independently of the kernel
+mode. All modes default to `standard`, which keeps Lean's usual caching policy.
+Evictions can increase runtime and change whether a proof fits a heartbeat
+budget. See [measurements](docs/measurements.md) for the tradeoff.
+
+```sh
+BLOODED_KERNEL=blood BLOODED_CACHE=compact ./blooded-lean -j2 benchmarks/Arithmetic.lean
+scripts/memory.py --compare-cache --pairs 2 --interval-ms 20
+scripts/benchmark.py --compare-cache --pairs 4
+```
+
 ## Where the replacement happens
 
 [Lean patch](patches/lean-4.33.1.patch) → [C++ adapter](bridge/adapter.hpp)

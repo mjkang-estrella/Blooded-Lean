@@ -21,8 +21,11 @@ ops = {
 }
 
 
-def run(mode, source, valid):
+def run(mode, source, valid, cache=None):
     env = dict(os.environ, BLOODED_KERNEL=mode, BLOODED_PROFILE="1")
+    env.pop("BLOODED_CACHE", None)
+    if cache:
+        env["BLOODED_CACHE"] = cache
     exe = stock if mode == "stock" else experimental
     result = subprocess.run([exe, "-j4", source], env=env, cwd=root, text=True,
                             capture_output=True, timeout=90)
@@ -32,6 +35,12 @@ def run(mode, source, valid):
     if mode == "stock":
         return
     stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", result.stderr)}
+    activity = [stats[key] for key in ("tables", "recent_hits", "replacements")]
+    if cache == "compact":
+        if not all(activity):
+            raise RuntimeError(f"{source} {mode}: compact cache was not exercised\n{log}")
+    elif any(activity):
+        raise RuntimeError(f"{source} {mode}: compact cache unexpectedly active\n{log}")
     expected = stats["eligible"]
     folds, evaluations = {
         "Recursion.lean": (12, 0), "Folds.lean": (2, 0), "Lists.lean": (0, 103),
@@ -87,4 +96,12 @@ for source in [*sorted((root / "tests").glob("*.lean")), generated, folds_file,
                *sorted((root / "benchmarks").glob("*.lean"))]:
     for mode in modes:
         run(mode, source, not source.name.startswith("Invalid"))
-print("All stock, original, shadow and blood verdicts agree.")
+
+arithmetic = root / "benchmarks/Arithmetic.lean"
+invalid = root / ".build/InvalidCache.lean"
+invalid.write_text(arithmetic.read_text().replace("= true := by", "= false := by"))
+run("stock", invalid, False)
+for mode in modes[1:]:
+    run(mode, arithmetic, True, cache="compact")
+    run(mode, invalid, False, cache="compact")
+print("Stock and patched verdicts agree, including after compact cache eviction.")

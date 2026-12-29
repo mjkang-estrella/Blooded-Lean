@@ -27,12 +27,33 @@ from Lean's normal reduction. Compilation or a check may itself exhaust the
 budget. These exceptions propagate. A successful comparison does not guarantee
 that tight resource limits produce identical outcomes.
 
+## Compact cache
+
+The optional [C++ cache](../bridge/cache.hpp) changes which intermediate
+expression pairs remain reachable during a call to `type_checker::check`.
+It is part of the trusted code whenever enabled, even in original or shadow
+mode. The first 512 entries of Lean's core normalization map stay in place.
+Further applications go to a lazily allocated table with 1,024 sets of two
+entries each. Other expression kinds still use Lean's map. The outer
+normalization cache, type inference and definitional equality tables are
+unchanged. The limit applies only to the additional table.
+
+Each hit requires Lean expression equality, as in the upstream map. Both
+key and result are owning Lean references. A miss still queries the original
+map before recomputing. The table belongs to the current check and thread.
+A scoped binding restores the previous table on return or exception. A
+different type checker bypasses it. The normal rules for cheap reduction
+still apply. Eviction may lead to repeated work under resource limits.
+
 ## Regression coverage
 
 - Blood tests cover boundary arithmetic and declines.
 - The source tests cover all opcodes, large operand fallback, definitional
   equality, rejection of a false equality and 216 seeded arithmetic examples.
 - A 4,096-element list exercises repeated reduction through `decide +kernel`.
+  With compact caching the tests require both reuse and eviction in each
+  patched mode on a valid claim and on its false counterpart. The expected
+  verdicts are also checked with the official executable.
 - Recursive tests cover chunk boundaries, intermediate overflow, a custom
   addition instance, fixed-list reuse, distinct tables, unsupported branching,
   24 seeded recurrences and deliberately false theorems.

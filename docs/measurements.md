@@ -115,3 +115,48 @@ pages. PSS_File includes resident executable and mapped data pages. Sample
 peaks can occur at different times and must not be added. Inspect wall time
 separately with `scripts/benchmark.py` because reading page tables and waiting
 for the next sample affect elapsed times.
+
+### Compact cache experiment
+
+`--compare-cache` fixes the kernel at `blood` and switches only the
+`BLOODED_CACHE` policy. Each pair reverses the order of the previous one.
+Both scripts clear inherited profiling, tracing and cache settings.
+The wall-clock script warms both modes first. The memory script measures
+every invocation.
+
+```sh
+scripts/sunblock.sh "$PROOF" "$FC" --memory --compare-cache --interval-ms 300 --pairs 2
+scripts/sunblock.sh "$PROOF" "$FC" --compare-cache --pairs 2
+scripts/memory.py benchmarks/Arithmetic.lean --compare-cache --interval-ms 20 --pairs 2
+scripts/benchmark.py benchmarks/Arithmetic.lean --compare-cache --pairs 4
+```
+
+With profiling enabled, `recent_hits` and `replacements` count successful
+lookups and evictions in the optional table. `tables` counts allocations
+over the process lifetime. `core_map_peak` records the largest number of
+entries observed in one ordinary core normalization map, excluding the
+optional table. A separate A038098 prefix run recorded 443,167 entries
+with standard caching and 6,873 with compact caching. The compact run
+allocated 43 tables over its lifetime. A single table holds at most 2,048
+expression pairs. Entry counts are a poor proxy for resident memory because
+Lean expressions can share subtrees.
+
+Median peak memory in MiB across two pairs per input on the shared host.
+
+| Input | Standard RSS | Compact RSS | RSS saved | Standard anonymous PSS | Compact anonymous PSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [A038098 prefix](../benchmarks/results/2026-12-29-cache-sunblock-memory.jsonl) | 7,428.1 | 7,099.6 | 4.4% | 875.5 | 584.0 |
+| [Arithmetic](../benchmarks/results/2026-12-29-cache-arithmetic-memory.jsonl) | 560.9 | 493.4 | 12.0% | 132.3 | 64.3 |
+
+The A038098 prefix saved 328.5 MiB of peak RSS. Sampled peak anonymous PSS
+fell by 33.3%, while sampled file PSS stayed near 6,507 MiB. Mapped files
+account for much of the resident footprint on this Mathlib input.
+
+In separate timing runs, the [prefix](../benchmarks/results/2026-12-29-cache-sunblock-time.jsonl)
+took 11.61 s with standard caching and 11.08 s with compact caching
+(medians of two pairs). [Arithmetic](../benchmarks/results/2026-12-29-cache-arithmetic-time.jsonl)
+took 0.845 s and 0.511 s respectively (four pairs). Other processes on the
+host competed for resources. Compare modes within this experiment only.
+The small prefix timing difference needs more runs on an idle host.
+Compact caching remains opt-in because other proofs may repeatedly need
+evicted results.

@@ -19,6 +19,9 @@ if [[ ${1:-} == --profile ]]; then
         echo "$mode"
         BLOODED_KERNEL=$mode ./blooded-lean -j2 .build/SunBlock.lean
     done
+elif [[ ${1:-} == --memory ]]; then
+    shift
+    scripts/memory.py .build/SunBlock.lean "$@"
 else
     scripts/benchmark.py .build/SunBlock.lean "$@"
 fi
