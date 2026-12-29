@@ -496,7 +496,12 @@ std::optional<Val> Compiler::split(Block & b, Head const & h, std::vector<Val> c
             for (unsigned i = 0; i < r.rules[j].fields; ++i) fields.push_back(variable(runtime(c, local_operand(c.fresh(), false))));
             int self = runtime(c, {Operand::Self, true, 0}, true);
             Head t = expose(c, step(c, self, 1, j, fields), rest, Mode::Lazy);
-            extra = std::min(extra, t.kind == Kind::Lambda ? lambda_depth(t.val.e) : 0);
+            while (t.kind == Kind::Variable && rest.empty() && bindings[t.val.bind].delayed)
+                t = expose(c, Val(bindings[t.val.bind].value), rest, Mode::Lazy);
+            // The step function of a definition by structural recursion takes the
+            // changing parameters after the table.
+            bool waits = t.kind == Kind::Global && t.info->kind == Constant_::Definition && rest.size() < t.info->arity;
+            extra = std::min(extra, t.kind == Kind::Lambda ? lambda_depth(t.val.e) : waits ? t.info->arity - static_cast<unsigned>(rest.size()) : 0);
         }
         Block c(&b, true, 1 + extra);
         int self = runtime(c, {Operand::Self, true, 0}, true);

@@ -40,7 +40,8 @@ subterm at a time.
   together with a table of all earlier values. If only the direct predecessors
   are used, the compiler loops over the value alone. For this it expands the step
   function, a definition that may still wait for the table, where the table is an
-  argument.
+  argument. If the step function also waits for arguments that change with every
+  call, such as an accumulator, they become parameters of the loop.
 - Types and proofs are erased. A term that needs one after all, such as a
   recursion on an accessibility proof, reaches an erased word and declines.
 - `Eq.rec` and the recursors of other propositions with rule K are no-ops if the
