@@ -55,7 +55,10 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         switch (e.kind()) {
         case expr_kind::BVar: v = sub(e); continue;
         case expr_kind::MData: continue;
-        case expr_kind::Lit: return {Kind::Literal, {-1, e, -1}};
+        case expr_kind::Lit:
+            if (!is_string_lit(e)) return {Kind::Literal, {-1, e, -1}};
+            v = {-1, string_lit_to_constructor(e), -1};
+            continue;
         case expr_kind::Sort: case expr_kind::Pi: return {Kind::Junk, v};
         case expr_kind::FVar: case expr_kind::MVar: throw Unsupported();
         case expr_kind::App: args.push_back(sub(app_arg(e))); v = sub(app_fn(e)); continue;
@@ -477,7 +480,7 @@ Operand Compiler::strict(Block & b, Val const & v) {
     if (h.kind == Kind::Literal || h.kind == Kind::Lambda) {
         Operand o = atom(b, h.val);
         if (o.evaluated || o.cls != Operand::Const) return o;
-        return h.kind == Kind::Literal && o.word != erased ? Operand{Operand::Const, true, o.word} : force(b, o);
+        return h.kind == Kind::Literal ? Operand{Operand::Const, true, o.word} : force(b, o);
     }
     if (h.kind == Kind::Ctor && h.info->fields == 0 && args.size() == h.info->arity) {
         unsigned g = m.global(const_name(h.val.e));
@@ -596,7 +599,7 @@ Operand Compiler::atom(Block & b, Val const & v) {
     if (v.bind >= 0) return fetch(b, v.bind);
     expr const & e = v.e;
     if (is_sort(e) || is_pi(e)) return Operand();
-    if (is_lit(e)) { Word w = m.literal(e); return {Operand::Const, w != erased, w}; }
+    if (is_nat_lit(e)) return {Operand::Const, true, m.literal(e)};
     std::vector<Val> args;
     if (v.env < 0) {
         if (!is_lambda(e)) {

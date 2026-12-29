@@ -78,7 +78,7 @@ constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13
 constexpr size_t retained = 1 << 20;
 // Table of shared calls, see machine.blood: counters, then entries of four words.
 constexpr size_t memo_sites = 4096, first_memo = 4 << 12, max_memo = 4 << 18;
-constexpr Word chunk = 1 << 16, max_time = 1ULL << 34;
+constexpr Word chunk = 1 << 16, max_time = 1ULL << 38;
 
 struct Machine {
     environment env;
@@ -307,7 +307,6 @@ struct Machine {
         return g;
     }
     Word literal(expr const & e) {
-        if (!is_nat_lit(e)) return erased; // String
         nat const & n = lit_value(e).get_nat();
         if (n.is_small()) return immediate(n.get_small_value());
         for (auto const & l : literals) if (is_eqp(l.first, e)) return l.second;

@@ -280,6 +280,67 @@ priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
     r
 }
 
+// Remainder of a long number by d < 2^61. Folds four words at a time into a
+// two word value that stays congruent, so only the end needs a division.
+priv fn fold_words(x: [u64], d: u64) -> u64 {
+    let b1 = (18446744073709551615 % d + 1) % d
+    let b2 = mul_mod(b1, b1, d)
+    let b3 = mul_mod(b2, b1, d)
+    let b4 = mul_mod(b2, b2, d)
+    let b5 = mul_mod(b4, b1, d)
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let i = x.len()
+    while (i & 3) != 0 {
+        i -= 1
+        let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: lo, lo: x[i] }, d) catch { _ => return 0 }
+        lo = r
+    }
+    while i > 0 {
+        i -= 4
+        let part = x[i..i + 4]
+        let p = std.u64.mul_wide(part[1], b1)
+        let q = std.u64.mul_wide(part[2], b2)
+        let r = std.u64.mul_wide(part[3], b3)
+        let s = std.u64.mul_wide(lo, b4)
+        let t = std.u64.mul_wide(hi, b5)
+        let (a, c) = std.u64.add_carry(part[0], p.lo, 0)
+        let (e, f) = std.u64.add_carry(q.lo, r.lo, 0)
+        let (g, h) = std.u64.add_carry(s.lo, t.lo, 0)
+        let (j, k) = std.u64.add_carry(a, e, 0)
+        let (l, m) = std.u64.add_carry(j, g, 0)
+        lo = l
+        // The sum is below 5 * 2^64 * d + 2^64, so nothing wraps.
+        hi = p.hi + q.hi + r.hi + s.hi + t.hi + c + f + h + k + m
+    }
+    let (_, r) = std.u64.div_rem_wide(std.u64.Wide { hi: hi % d, lo: lo }, d) catch { _ => return 0 }
+    r
+}
+
+priv fn remainder(code: [u64], heap: [u64], big: [u64], x: u64, d: u64) -> u64 {
+    let n = limbs(code, heap, x)
+    let p = (x >> 3) + 1
+    if (x & 7) == 6 { return fold_words(code[p..p + n], d) }
+    if (heap[p - 1] & 15) == 10 { return fold_words(big[heap[p]..heap[p] + n], d) }
+    fold_words(heap[p..p + n], d)
+}
+
+// x mod y or gcd x y with one long and one short operand, tagged. 0 if the
+// general path has to do it.
+priv fn short(code: [u64], heap: [u64], big: [u64], op: u64, x: u64, y: u64) -> u64 {
+    if op != 7 && op != 8 { return 0 }
+    let long = x
+    let d = y >> 1
+    if (y & 1) == 0 {
+        if op == 7 || (x & 1) == 0 { return 0 }
+        long = y
+        d = x >> 1
+    }
+    if d == 0 || d >= 2305843009213693952 || (long & 1) == 1 { return 0 }
+    let r = remainder(code, heap, big, long, d)
+    ((if op == 7 { r } else { gcd(r, d) }) << 1) | 1
+}
+
 priv fn pow_mod(a: u64, b: u64, m: u64) -> u64 {
     let r = 1 % m
     let x = a % m
@@ -655,7 +716,8 @@ pub fn run_machine(code: [u64], mut glob: [u64], mut heap: [u64], mut stack: [u6
                             r = if o == 6 { 1 } else { x }
                         } else if (o == 6 || o == 7) && compare(code, heap, big, x, y) == 0 {
                             r = if o == 6 { 1 } else { x }
-                        } else {
+                        } else { r = short(code, heap, big, o, x, y) }
+                        if r != 0 { now += (limbs(code, heap, x) + limbs(code, heap, y)) >> 4 } else {
                             let need = large_size(code, heap, o, x, y)
                             if need == 0 {
                                 st[10] = o
@@ -1279,6 +1341,34 @@ test "arithmetic beyond one word" {
 }
 
 priv fn n(x: u64) -> u64 { (x << 1) | 1 }
+
+test "long remainders" {
+    let x: [u64; 11] = [0; 11]
+    let seed: u64 = 88172645463325252
+    for i in 0..11 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        x[i] = seed
+    }
+    let divisors: [u64; 6] = [1, 2, 3, 4294967297, 1099511627791, 2305843009213693951]
+    for k in 0..=11 {
+        for j in 0..6 {
+            let d = divisors[j]
+            let r: u64 = 0
+            let i = k
+            while i > 0 {
+                i -= 1
+                let (_, s) = std.u64.div_rem_wide(std.u64.Wide { hi: r, lo: x[i] }, d) catch { _ => return }
+                r = s
+            }
+            assert fold_words(x[0..k], d) == r
+        }
+    }
+    let top: [u64; 8] = [18446744073709551615; 8]
+    // 2^512 - 1 modulo 2^61 - 1, where 2^61 = 1
+    assert fold_words(top[0..8], 2305843009213693951) == 16777215
+}
 
 test "immediate operations agree with natural number semantics" {
     assert quick(1, n(2), n(7)) == n(0)
