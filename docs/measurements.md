@@ -100,3 +100,18 @@ scripts/benchmark.py benchmarks/WeightedList.lean --pairs 6
 scripts/benchmark.py benchmarks/Arithmetic.lean --pairs 6
 BLOODED_TRACE=1 BLOODED_PROFILE=1 BLOODED_KERNEL=shadow ./blooded-lean -j2 benchmarks/Recursion.lean
 ```
+
+## Memory on Linux
+
+Run `scripts/memory.py benchmarks/WeightedList.lean --pairs 2` to reverse the
+order on the second pair. For a large Mathlib input use `--interval-ms 400`
+to reduce sampling overhead. The command inherits the caller's Lean import path.
+Use a trusted input that should pass. Any nonzero exit stops the measurement.
+
+The kernel reports peak resident memory through wait4. The other fields are
+independent sample maxima from smaps_rollup, in KiB. PSS divides shared pages
+among processes. PSS_Anon includes anonymous allocations and copy-on-write
+pages. PSS_File includes resident executable and mapped data pages. Sample
+peaks can occur at different times and must not be added. Inspect wall time
+separately with `scripts/benchmark.py` because reading page tables and waiting
+for the next sample affect elapsed times.
