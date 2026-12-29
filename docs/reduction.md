@@ -104,6 +104,13 @@ translation, collections and long arithmetic counts against the machine, but
 costs no heartbeats, and neither does anything in shadow mode. A run that would
 exceed the heartbeats left declines.
 
+Lean and the machine recognize repeated calls in different ways, and a program can
+take exponential time in one of them only. If a run takes longer than a tenth of
+a second, Lean's own reduction gets a small number of heartbeats to finish the same
+term, and again each time the run has taken twice as long. This costs a few percent
+of the time. If Lean finishes, its value counts, and the checker stops using the
+machine, because the next terms tend to be of the same kind.
+
 After a decline the machine turns everything under evaluation back into
 suspensions, so finished work stays available to the next term. If a collection
 has already dropped the contents of such a suspension, all values except numbers

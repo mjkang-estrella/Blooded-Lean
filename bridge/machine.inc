@@ -128,6 +128,9 @@ constexpr size_t retained = 1 << 20, state_words = 32;
 constexpr size_t memo_sites = 3 * 4096, first_memo = 4 << 12, max_memo = 4 << 18;
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38, cast_time = 1 << 24;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
+// Trials of Lean's reduction, see Machine::trial. It uses about 2.4 million
+// heartbeats per second, so they take 2% of the time each, and 4% together.
+constexpr double first_trial = 0.1, trial_heartbeats = 50000, last_trial = 80;
 constexpr Word steps_per_node = 128;     // of translation, by time
 
 // Lean only exports a function that adds one heartbeat. A scope_heartbeat saves
@@ -145,6 +148,12 @@ static void charge(size_t n) {
 }
 
 static thread_local unsigned disabled = 0;
+static bool is_atom(expr const & e);
+static double processor_time() {
+    timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec + 1e-9 * t.tv_nsec;
+}
 struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
 
 // The equations of Nat that the translation applies to variables. Lean computes
@@ -196,6 +205,7 @@ struct Machine {
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
     long credit = 1L << 26;          // steps that declined runs may still waste
+    size_t trial_cost = 0;           // heartbeats of a successful trial
     Word work = 0;                   // steps charged for translation
     Word aside = 0;                  // part of st[6] that Lean would not count as reductions
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
@@ -886,15 +896,33 @@ struct Machine {
         std::cerr << "\n";
     }
 
+    // Lean's own reduction with a small budget. It ends early on some programs
+    // that take long here, for example if it recognizes more repeated calls.
+    // Fresh caches keep the memory of a failed trial from staying around.
+    optional<expr> trial(expr const & e, size_t budget) {
+        Disable guard;
+        scope_heartbeat used(0);
+        scope_max_heartbeat most(budget);
+        try {
+            expr r = type_checker(env).whnf(e);
+            trial_cost = heartbeats();
+            if (is_atom(r)) return some_expr(r);
+        } catch (throwable &) {}
+        return none_expr();
+    }
+
     // Evaluate e, or explain why not. The steps so far are st[6]. An intact
     // state can be unwound.
-    // The heartbeats left are `limit`, if there is a limit.
-    optional<expr> attempt(expr const & e, char const * & reason, bool & intact, std::optional<size_t> limit) {
+    // The heartbeats left are `limit`, if there is a limit. If Lean's own
+    // reduction was faster, the run is not finished but there is a result.
+    optional<expr> attempt(expr const & e, char const * & reason, bool & intact, bool & finished, std::optional<size_t> limit) {
         Word begin = st[6];
         auto heartbeats = [&, start = aside] { return (st[6] - begin - (aside - start)) / steps_per_heartbeat; };
         unsigned g;
         try { g = global(e); } catch (Unsupported &) { return none_expr(); }
         st[0] = 1; st[2] = global_word(g); st[3] = 0; st[5] = 0; st[28] = 0;
+        double started = processor_time(), next_trial = first_trial;
+        unsigned turns = 0;
         while (true) {
             intact = false;
             check_system("blooded: machine", true);
@@ -906,13 +934,21 @@ struct Machine {
             intact = true;
             if (status == 1) {
                 auto r = result();
-                if (!r) reason = "result is not a literal";
+                if (r) finished = true; else reason = "result is not a literal";
                 return r;
             }
             if (st[6] - begin > max_time) { reason = "step limit"; return none_expr(); }
             // Lean may see that two terms agree without computing them.
             if (st[28] && st[6] > st[28] + cast_time + (st[28] - begin) / 2) { reason = "long comparison"; return none_expr(); }
             if (limit && heartbeats() > *limit) { reason = "heartbeats"; return none_expr(); }
+            if ((status == 2 || ++turns % 64 == 0) && next_trial <= last_trial) {
+                double spent = processor_time() - started;
+                if (spent > next_trial) {
+                    size_t budget = static_cast<size_t>(spent * trial_heartbeats);
+                    if (auto r = trial(e, limit ? std::min(budget, *limit) : budget)) return r;
+                    next_trial = 2 * (processor_time() - started);
+                }
+            }
             if (status == 2) continue;
             if (status == 3) {
                 compile(st[7]);
@@ -962,20 +998,24 @@ struct Machine {
             // Lean's own reduction must find the counter unchanged if it has to
             // start over. Every limit except cancellation declines.
             scope_heartbeat scope(0);
-            auto give_up = [&] { restore.intact = false; credit = 0; reason = "resource limit"; };
-            try { r = attempt(e, reason, restore.intact, limit); }
+            auto give_up = [&] { restore.ok = restore.intact = false; credit = 0; reason = "resource limit"; };
+            try { r = attempt(e, reason, restore.intact, restore.ok, limit); }
             catch (throwable &) { give_up(); }
             catch (std::bad_alloc &) { give_up(); }
             catch (std::length_error &) { give_up(); }
         }
         Word spent = st[6] - begin;
         count(stats.steps, spent);
-        if (r) {
-            restore.ok = true;
+        if (r && restore.ok) {
             Word again = std::min(spent, lost);
             lost -= again;
             credit -= static_cast<long>(again);
             if (limit && blooded::mode == blooded::Mode::blood) charge((spent - (aside - start)) / steps_per_heartbeat);
+        } else if (r) {
+            // The next terms are probably of the same kind.
+            credit = 0;
+            count(stats.outrun, 1);
+            if (limit) charge(trial_cost);
         } else {
             credit -= static_cast<long>(spent) + 1000;
             count(stats.declined, 1);

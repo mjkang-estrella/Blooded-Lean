@@ -23,6 +23,8 @@ partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
                    "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
                    "InvalidKnownShape", "CastCost", "InvalidCastScope"}
+# Programs that the kernel's own reduction finishes sooner.
+outrun = {"Trial"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):
@@ -48,6 +50,7 @@ def check(source, cache="standard"):
         if (stats["traps"] or stats["mismatches"] or idle
                 or bool(used) != (mode != "original" and source.stem not in stuck)
                 or (stats["declined"] and source.stem not in partial)
+                or (mode != "original" and source.stem in outrun and not stats["outrun"])
                 or any(activity) != (cache == "compact" and mode != "blood")):
             raise RuntimeError(f"{source} {mode}: unexpected counters\n{run.stderr}")
         lines.append(f"{mode} {used}+{stats['declined']}")
