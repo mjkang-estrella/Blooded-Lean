@@ -68,11 +68,18 @@ bits or more live in an area that the collector never moves.
 
 Lean caches the normal form of every closed term, and proofs depend on it.
 Without sharing, a naive Fibonacci function takes exponential time. The machine
-keeps a table of earlier calls. Its keys describe the arguments up to a small
-depth, including suspended ones, and a finished call is also recorded in the more
-evaluated form that its arguments have by then. Call sites that rarely hit pause,
-cheap calls are not recorded, and entries without hits are dropped first when
-memory grows.
+keeps a table of earlier calls. A call that is suspended stays recognizable: the
+object holds the function and its arguments, so nested calls look like the
+expression in Lean's cache. Equal suspended calls in one body share an object.
+
+Every call has a hash by the addresses of its arguments, which finds large shared
+arguments such as the tail of a list. Where it pays, a second hash describes
+their structure up to a small depth and finds equal ones that were built again. A
+finished call is also recorded in the more evaluated form that its arguments
+have by then, and a lookup first replaces suspended arguments whose values the
+table knows. A hit always requires equal function and arguments. Call sites that
+rarely hit pause, cheap calls are not recorded, and entries without hits are
+dropped first when memory grows.
 
 ## Limits
 

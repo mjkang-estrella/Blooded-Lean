@@ -177,6 +177,13 @@ void Compiler::tail(Block & b, Val const & v, std::vector<Val> args) {
     close_suspensions(b, from);
 }
 
+std::vector<Operand> Compiler::operands(Block & b, Constant_ const * info, std::vector<Val> const & args) {
+    std::vector<Operand> r;
+    for (size_t i = 0; i < args.size(); ++i)
+        r.push_back(info && info->use_of(i) ? Operand() : atom(b, args[args.size() - 1 - i]));
+    return r;
+}
+
 void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
     auto arg = [&](size_t i) -> Val const & { return args[args.size() - 1 - i]; };
     auto ret = [&](Operand const & o) {
@@ -184,15 +191,13 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         else { b.emit(Tail); b.operand(o); b.emit(0); }
     };
     auto call = [&](Operand const & f, Constant_ const * info) {
-        std::vector<Operand> ops;
-        for (size_t i = 0; i < args.size(); ++i)
-            ops.push_back(info && info->use_of(i) ? Operand() : atom(b, arg(i)));
+        std::vector<Operand> ops = operands(b, info, args);
         // Calls consult earlier results. The machine treats tail calls
         // separately, since recording their results needs stack space.
         if (!ops.empty()) {
             bool last = !b.nested && !(b.parent && !b.function);
             b.emit(Share);
-            b.sites.push_back(b.code.size());
+            b.sites.push_back({b.code.size(), false});
             b.emit(last ? 1ULL << 32 : 0);
         } else b.emit(Tail);
         b.operand(f);
@@ -722,6 +727,21 @@ Operand Compiler::atom(Block & b, Val const & v) {
             return local_operand(dst, false);
         }
     }
+    if ((h.kind == Kind::Variable || h.kind == Kind::Global) && args.size() <= 200 && b.next < max_locals / 2) {
+        // Suspend the call itself. Nested calls then have the structure of the
+        // expression, like the terms in Lean's caches.
+        if (auto id = known_call(b, v)) return fetch(b, *id);
+        Operand f = h.kind == Kind::Variable ? fetch(b, h.val.bind) : Operand{Operand::Const, false, global_word(m.global(const_name(h.val.e)))};
+        std::vector<Operand> ops = operands(b, h.info, args);
+        unsigned dst = b.next;
+        b.emit(Make); b.target(dst);
+        b.sites.push_back({b.code.size(), true});
+        b.emit(Apply); b.emit(ops.size() + 1); b.operand(f);
+        for (auto const & o : ops) b.operand(o);
+        b.fresh();
+        name_call(b, v, local_operand(dst, false));
+        return local_operand(dst, false);
+    }
     Block c(&b, false, 0);
     tail(c, v, {});
     return close(b, c);
@@ -788,10 +808,10 @@ Word Compiler::finish(Block & b) {
     // recognized as equal by their code.
     Word hash = image.size();
     for (Word w : image) { hash = (hash ^ w) * 11400714819323198485ULL; hash ^= hash >> 29; }
-    enum : char { Plain, Address, Site };
+    enum : char { Plain, Address, Call, Object };
     std::vector<char> kind(image.size(), Plain);
     for (size_t at : addresses) kind[at] = Address;
-    for (size_t at : b.sites) kind[at + 3] = Site; // upper half: tail call, lower half: number
+    for (auto const & s : b.sites) kind[s.at + 3] = s.object ? Object : Call;
     auto range = m.blocks.equal_range(hash);
     for (auto it = range.first; it != range.second; ++it) {
         Word start = it->second;
@@ -799,14 +819,16 @@ Word Compiler::finish(Block & b) {
         bool same = true;
         for (size_t i = 0; same && i < image.size(); ++i) {
             Word w = image[i], old = m.code[start + i];
-            same = kind[i] == Site ? w >> 32 == old >> 32 : (kind[i] == Address ? w + start : w) == old;
+            same = kind[i] == Call ? w >> 32 == old >> 32 : kind[i] == Object ? w == (old & 255) :
+                (kind[i] == Address ? w + start : w) == old;
         }
         if (same) return start;
     }
     Word start = m.code.size();
     for (size_t at : addresses) image[at] += start;
-    for (size_t at : b.sites) {
-        image[at + 3] |= std::min(m.sites, 4095u);
+    for (auto const & s : b.sites) {
+        Word site = std::min(m.sites, 4095u);
+        image[s.at + 3] |= s.object ? (site + 1) << 8 : site;
         m.sites += m.sites < 4096;
     }
     m.code.insert(m.code.end(), image.begin(), image.end());

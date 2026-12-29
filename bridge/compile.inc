@@ -90,7 +90,10 @@ struct Block {
     struct Ref { size_t pos; Operand::Class cls; Word index; bool use, tagged; };
     std::vector<Ref> refs;
     std::vector<size_t> labels; // words holding block relative addresses
-    std::vector<size_t> sites;  // words that will hold the number of a call site
+    // Words that will hold the number of a call site: in the lower half for
+    // SHARE, and in bits 8 to 20 of the header of a suspended call.
+    struct Site { size_t at; bool object; };
+    std::vector<Site> sites;
     std::vector<Operand> captured;
     std::unordered_map<int, Operand> known;
     std::vector<std::pair<int, std::optional<Operand>>> trail;
@@ -159,6 +162,9 @@ struct Compiler {
     // grown by a number of copies, and become closures after that.
     std::map<std::pair<object *, int>, int> functions;
     unsigned copies = 64;
+    // Bindings of calls that have an operand somewhere, by term and environment.
+    struct CallHash { size_t operator()(std::pair<int, expr> const & k) const { return hash(k.second) * 31 + k.first; } };
+    std::unordered_map<std::pair<int, expr>, int, CallHash> calls;
     explicit Compiler(Machine & m): m(m) {}
 
     enum class Mode { Lazy, Strict, Tail, Peek };
@@ -374,7 +380,15 @@ struct Compiler {
     Operand atom(Block & b, Val const & v);
     bool cheap(Block & b, Val const & v, unsigned depth);
     bool partial(Block & b, Val const & v, int & self);
-    Operand suspend(Block & b, Head const & h, std::vector<Val> & args);
+    // Equal calls in reach of each other share one object and its value.
+    std::optional<int> known_call(Block const & b, Val const & v) const {
+        auto it = calls.find({v.env, v.e});
+        return it != calls.end() && has_operand(b, it->second) ? std::optional<int>(it->second) : std::nullopt;
+    }
+    void name_call(Block & b, Val const & v, Operand const & o) {
+        calls[{v.env, v.e}] = runtime(b, o);
+    }
+    std::vector<Operand> operands(Block & b, Constant_ const * info, std::vector<Val> const & args);
     Operand close(Block & b, Block & child);
     void close_suspensions(Block & b, size_t from) {
         for (size_t i = from; i < b.suspensions.size(); ++i)

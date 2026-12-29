@@ -91,3 +91,66 @@ def total : Nat → Nat → Nat
  | n+1, a => total n (a + dbl n (if n = 0 then 13 else 4) 0)
 example : total 300 0 ≠ 1 := by decide +kernel
 end OneSite
+
+/-! Arguments that are rebuilt, shared, or never evaluated. -/
+
+namespace Distance
+def dist : Nat → List Nat → List Nat → Nat
+ | 0, _, _ => 0
+ | n+1, x :: xs, y :: ys => if x = y then dist n xs ys else 1 + min (dist n xs ys) (min (dist n xs (y :: ys)) (dist n (x :: xs) ys))
+ | _, xs, ys => xs.length + ys.length
+example : dist 100 (List.replicate 20 0) (List.replicate 20 1) = 20 := by decide +kernel
+def distChar : Nat → List Char → List Char → Nat
+ | 0, _, _ => 0
+ | n+1, x :: xs, y :: ys => if x = y then distChar n xs ys else 1 + min (distChar n xs ys) (min (distChar n xs (y :: ys)) (distChar n (x :: xs) ys))
+ | _, xs, ys => xs.length + ys.length
+example : distChar 100 "aaaaaaaaaaaaaa".toList "bbbbbbbbbbbbbb".toList = 14 := by decide +kernel
+end Distance
+
+namespace Interleaved
+def il : List Nat → List Nat → List Nat → Bool
+ | [], [], [] => true
+ | a :: as, [], c :: cs => a = c && il as [] cs
+ | [], b :: bs, c :: cs => b = c && il [] bs cs
+ | a :: as, b :: bs, c :: cs => (a = c && il as (b :: bs) cs) || (b = c && il (a :: as) bs cs)
+ | _, _, _ => false
+def row (n k : Nat) : List Nat := List.replicate n 0 ++ [k]
+example : il (row 24 1) (row 24 1) (row 48 1 ++ [0]) = false := by decide +kernel
+end Interleaved
+
+namespace State
+def slow : Nat → Nat → Nat
+ | 0, a => a
+ | n+1, a => slow n (a+1)
+-- nobody ever looks at s
+def unused : Nat → Nat → Nat
+ | 0, _ => 1
+ | 1, _ => 1
+ | n+2, s => unused (n+1) (slow 3 s) + unused n (slow 3 (slow 3 s))
+example : Nat.ble (unused 60 5) 10000000000000 = true := by decide +kernel
+def step (l : List Nat) : List Nat := l.map (· + 1)
+def list : Nat → List Nat → Nat
+ | 0, s => s.length
+ | 1, s => s.length
+ | n+2, s => list (n+1) (step s) + list n (step (step s))
+example : Nat.ble (list 40 (List.range 300)) 0 = false := by decide +kernel
+structure R where (a b c d e f g h i j k l m n o p q : Nat)
+def turn (r : R) : R := match r with | ⟨a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q⟩ => ⟨b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,a⟩
+def record : Nat → R → Nat
+ | 0, s => s.a
+ | 1, s => s.b
+ | n+2, s => record (n+1) (turn s) + record n (turn (turn s))
+example : Nat.ble (record 40 ⟨1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17⟩) 0 = false := by decide +kernel
+end State
+
+namespace FibTree
+inductive T | leaf | node (l r : T)
+def fib : Nat → T
+ | 0 => .leaf
+ | 1 => .leaf
+ | n+2 => .node (fib (n+1)) (fib n)
+def size : T → Nat → Nat
+ | .leaf, _ => 1
+ | .node l r, c => size l c + size r c
+example : size (fib 60) (State.slow 9 9) = 2504730781961 := by decide +kernel
+end FibTree

@@ -123,9 +123,9 @@ struct Buffers { Space heap, spare, stack, memo; std::vector<Word> code, glob; }
 static thread_local Buffers pool;
 
 constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13, max_stack = 1 << 24;
-constexpr size_t retained = 1 << 20, state_words = 20;
+constexpr size_t retained = 1 << 20, state_words = 28;
 // Table of shared calls, see machine.blood: counters, then entries of four words.
-constexpr size_t memo_sites = 4096, first_memo = 4 << 12, max_memo = 4 << 18;
+constexpr size_t memo_sites = 2 * 4096, first_memo = 4 << 12, max_memo = 4 << 18;
 constexpr Word chunk = 1 << 16, max_time = 1ULL << 38;
 constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduction
 constexpr Word steps_per_node = 128;     // of translation, by time
@@ -213,7 +213,7 @@ struct Machine {
         if (!standard(env) || !usual_arithmetic(env)) credit = 0;
     }
     ~Machine() {
-        if (debug) for (size_t i = 0; i < sites && i < memo.size(); ++i)
+        if (debug) for (size_t i = 0; i < std::min(sites, 4096u) && i < memo.size(); ++i)
             if (memo[i]) std::cerr << "machine: site " << i << " lookups=" << (memo[i] & 0xffffffff) << " hits=" << (memo[i] >> 32) << "\n";
         for (Space * p : {&heap, &spare, &stack, &memo}) if (p->size() > retained) p->release();
         if (code.capacity() > retained) std::vector<Word>().swap(code);
@@ -793,7 +793,7 @@ struct Machine {
         std::copy(memo.data(), memo.data() + memo_sites, next.data());
         for (size_t i = memo_sites; i < memo.size(); i += 4) {
             if (!memo[i]) continue;
-            size_t at = memo_sites + ((memo[i] >> 2) % (4 * entries / 8)) * 8;
+            size_t at = memo_sites + ((memo[i] >> 3) % (4 * entries / 8)) * 8;
             if (next[at]) at += 4;
             std::copy(memo.data() + i, memo.data() + i + 4, next.data() + at);
         }
