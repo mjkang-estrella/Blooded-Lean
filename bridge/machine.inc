@@ -692,7 +692,8 @@ struct Machine {
                     casts = false;
                     c.inlined = small(c.value, budget, abbreviation);
                     c.casts_inside = casts;
-                    c.casts = casts && std::count(c.use.begin(), c.use.end(), Constant_::Type);
+                    c.generic = std::count(c.use.begin(), c.use.end(), Constant_::Type);
+                    c.casts = casts && c.generic;
                 }
             } else if (info->is_constructor()) {
                 constructor_val v = info->to_constructor_val();

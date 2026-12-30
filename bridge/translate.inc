@@ -98,7 +98,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::Lambda: {
             if (args.empty()) return {Kind::Lambda, {-1, e, v.env, v.depth}};
             if (!functions.empty() && !conversion) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
-            Val a = inside && !conversion ? ground(args.back(), false) : args.back();
+            Val a = !conversion && (inside || (projections && shares(args.back()))) ? ground(args.back(), false) : args.back();
             args.pop_back();
             int env = extend(v.env, bind(b, a, binding_body(e)), v.depth);
             v = closure(binding_body(e), env);

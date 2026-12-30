@@ -35,7 +35,8 @@ refused = {"InvalidRefusedPower"}
 shared = {"Tables"}
 # Counters with a limit, for programs where a poor translation repeats code or work.
 limits = {"Chains": ("steps", 300_000_000), "CastChains": ("steps", 200_000_000), "LetChains": ("steps", 5_000_000),
-          "LetMatch": ("steps", 200_000), "SharedOperands": ("host_ops", 500), "Unrolled": ("steps", 1_000_000_000)}
+          "LetMatch": ("steps", 200_000), "SharedOperands": ("host_ops", 500), "Unrolled": ("steps", 700_000_000),
+          "GenericChains": ("steps", 3_000_000), "PairChains": ("steps", 300_000_000)}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):

@@ -36,8 +36,9 @@ subterm at a time.
 - Beta, let, projection and matches on known constructors disappear during
   translation. Small definitions are inlined. A long chain, where each definition
   calls the next one, would appear again in the code of every entry, so a definition
-  inside too many others becomes a call. Definitions that cast between types they
-  take as arguments are always inlined, because a call would lose these types.
+  inside too many others becomes a call. Definitions that take types as arguments
+  may nest deeper, because their code is better where the types are known. If they
+  also cast between these types, a call would decline, so they are always inlined.
 - If a match or projection reduces a closed term, its components become closed
   terms too, which are evaluated once for all users. Lean produces long chains of
   such terms when it unrolls a loop itself. The translation of one term follows

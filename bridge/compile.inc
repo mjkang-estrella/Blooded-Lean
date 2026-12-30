@@ -40,6 +40,7 @@ struct Constant_ {
     unsigned arity = 0, params = 0, fields = 0, index = 0, universes = 0;
     name induct; // of a constructor or recursor
     bool inlined = false, casts = false; // a small definition, one that casts between types it takes as arguments
+    bool generic = false;      // a definition that takes types as arguments
     bool casts_inside = false; // the same for any types, also in definitions that it expands
     unsigned height = 0; // definitions with a larger one unfold first
     static constexpr unsigned low = 32;
@@ -162,13 +163,17 @@ struct Compiler {
     unsigned fuel = 60000, inlines = 1500;
     // In a long chain each definition calls the next one, and code for each would
     // contain all others. So a definition inside too many others is a call. Most
-    // have a height of 32 at most and need no limit. Others count more, and the
-    // height of abbreviations is unknown. A cast that becomes a call would lose
-    // its types, so there is no limit for those that get them as arguments.
+    // have a height of 32 at most and need no limit. Others count more. The height
+    // of abbreviations is unknown. A definition with types as arguments has better
+    // code where these are known, so it can nest deeper. If it also casts, a call
+    // could not decide these casts, so there is no limit.
     static unsigned const max_height = Constant_::low, max_depth = 64;
-    static unsigned weight(Constant_ const & info) { return info.height > max_height && info.height != ~0u ? 8 : 1; }
+    static unsigned weight(Constant_ const & info) {
+        return info.casts ? 0 : info.height <= max_height || info.height == ~0u || info.generic ? 1 : 8;
+    }
     static bool too_deep(Val const & v, Constant_ const & info) {
-        return info.height > max_height && !info.casts && v.depth >= (info.height == ~0u ? max_depth + max_height : max_depth);
+        if (info.height <= max_height || info.casts) return false;
+        return v.depth >= max_depth + max_height * (info.height == ~0u ? 3 : info.generic ? 1 : 0);
     }
     unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
     unsigned long spent = 0;
@@ -311,6 +316,16 @@ struct Compiler {
             } else values.push_back(w.e);
         }
         return {-1, instantiate(v.e, values.size(), values.data()), -1, v.depth};
+    }
+    // Whether a closed computation takes part in an open term. If only numbers and
+    // functions do, the term is one of many calls that can use the same code.
+    bool shares(Val const & v) const {
+        unsigned range = v.env < 0 ? 0 : get_loose_bvar_range(v.e), i = 0;
+        for (int env = v.env; i < range && env >= 0; ++i, env = envs[env].parent) {
+            Val const & w = envs[env].value;
+            if (is_closed(w) && (is_app(w.e) || is_proj(w.e) || is_let(w.e)) && has_loose_bvar(v.e, i)) return true;
+        }
+        return false;
     }
     // Quick answer for terms with a long environment. The types of variables
     // do not count, no value and no conversion test depends on them.
