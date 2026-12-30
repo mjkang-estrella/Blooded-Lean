@@ -12,6 +12,8 @@
 - [x] Review the machine for wrong results, hangs and wrong rejections, and keep
       the findings as tests.
 - [x] Test injected wrong results and traps.
+- [x] Replay the [complete A038098 H3 file](docs/measurements.md#complete-a038098-h3-file)
+      against its prebuilt imports.
 
 ## Next
 
