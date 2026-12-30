@@ -1154,7 +1154,9 @@ struct Machine {
         unsigned arity = 0;
         Word address = 0;
         size_t before = code.size();
-        for (int attempt = 0; attempt < 2; ++attempt) {
+        // Expand less if the code gets too large.
+        enum { Large, Small, Nothing };
+        for (int expand = Large; expand <= Nothing; ++expand) {
             Compiler c(*this);
             struct Charge { Machine & m; Compiler & c; bool term; ~Charge() {
                 m.work += steps_per_node * c.spent;
@@ -1162,7 +1164,8 @@ struct Machine {
             } } charge{*this, c, origin[g] == Term};
             // Lean unrolls loops into thousands of terms that contain each other.
             c.hurried = charge.term && !leisure;
-            if (attempt) { c.inlines = c.copies = 0; c.fuel = 400000; }
+            c.large = expand == Large && !c.hurried;
+            if (expand == Nothing) { c.inlines = c.copies = 0; c.fuel = 400000; }
             finished.clear();
             parts.clear();
             try {
@@ -1175,6 +1178,7 @@ struct Machine {
             } catch (Unsupported &) {
                 address = 0;
                 truncate(before);
+                if (!c.enlarged) expand = std::max<int>(expand, Small);
                 if (debug) { std::cerr << "machine: cannot compile "; print(e); std::cerr << "\n"; }
             }
         }

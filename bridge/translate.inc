@@ -167,9 +167,10 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             }
             switch (info.kind) {
             case Constant_::Definition:
-                if (args.size() >= info.arity && inlines && ((info.inlined && !(info.large && hurried) && (conversion || !too_deep(v, info))) ||
+                if (args.size() >= info.arity && inlines && ((info.inlined && (large || !info.large) && (conversion || !too_deep(v, info))) ||
                         std::any_of(args.begin(), args.end(), [&](Val & a) { return unfinished(b, a); }))) {
-                    --inlines;
+                    enlarged |= info.large;
+                    inlined();
                     v = {-1, m.instance(info, e), -1, v.depth + weight(info)};
                     continue;
                 }
@@ -213,7 +214,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             }
             if (rule < 0 || static_cast<size_t>(rule) >= r.rules.size() || r.rules[rule].fields != fields.size() ||
                 uses_recursion(r, fixed.data() + r.params + r.motives) || !inlines) return {Kind::Case, v, &info};
-            --inlines;
+            inlined();
             args.resize(args.size() - info.arity);
             v = apply_rule(*this, r, rule, fixed, fields);
             continue;

@@ -188,6 +188,7 @@ bool Compiler::obligations(Block & b, Val const & v, Val const & w, std::vector<
 template<typename F> bool Compiler::probe(F const & f) {
     if (conversion) return f();
     auto before = std::make_pair(fuel, inlines);
+    if (inlines) inlines = max_inlines;
     unsigned start = conversion = std::min(400u, conversions);
     unsigned long work = spent;
     bool r = false;

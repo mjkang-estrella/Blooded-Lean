@@ -93,6 +93,17 @@ def digit {motive : Nat → Type} (zero : motive 0) (step : ∀ n b, motive n �
 def digits : (fuel n : Nat) → (fun _ : Nat => Nat) n
   | 0, _ => 0
   | k + 1, n => digit (motive := fun _ => Nat) 0 (fun n b s => (s * 7 + 3 * n + b) % 1000003) n (digits k (n / 2))
+-- The cast in this one never runs. Its many uses must not turn the last cast into a call.
+def seldom {α β : Type} (h : α = β) (a : α → Nat) (b : Nat → β) (n : Nat) (x : α) : β :=
+  if n = 0 then h ▸ x
+  else if n % 3 = 0 then b ((a x * 3 + n) % 10007)
+  else if n % 3 = 1 then b ((a x * 5 + 7) % 10007)
+  else b ((a x + 1) % 10007)
+abbrev use (s n i : Nat) : Nat := seldom (rfl : Nat = Nat) (fun x => x) (fun x => x) (n + i) (s + i)
+def crowd (s n : Nat) : Nat :=
+  let t := use s n 1 + use s n 2 + use s n 3 + use s n 4 + use s n 5 + use s n 6 + use s n 7 + use s n 8 +
+    use s n 9 + use s n 10 + use s n 11 + use s n 12 + use s n 13 + use s n 14 + use s n 15 + use s n 16
+  if t % 2 = 0 then cast (rfl : Nat = Nat) (t % 100003) else t % 50021
 
 example : Nat.beq (fib 16 16) 987 = true := by decide +kernel
 example : Nat.beq (count 20000 1 1) 60002 = true := by decide +kernel
@@ -102,6 +113,7 @@ example : Nat.beq (viaMatch 500 1) 57058 = true := by decide +kernel
 example : Nat.beq (viaChain 200 1) 842343 = true := by decide +kernel
 example : Nat.beq (converts 500 1) 726508 = true := by decide +kernel
 example : Nat.beq (digits 400 (3 ^ 200)) 73915 = true := by decide +kernel
+example : Nat.beq ((List.range 1000).foldl crowd 1) 78690 = true := by decide +kernel
 -- One proof with several terms: the later ones need the types, the first one does not.
 theorem together : (Nat.beq (fib 14 14) 377 && Nat.beq (viaMatch 200 1) 842343 && Nat.beq (viaChain 100 1) 868835) = true := by
   decide +kernel

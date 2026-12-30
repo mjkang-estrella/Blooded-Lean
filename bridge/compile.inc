@@ -162,7 +162,12 @@ struct Compiler {
     struct Loop { name rec; std::vector<Val> minors; Block * block; int self; };
     std::vector<Loop> loops;
     unsigned failures = 0; // split loops given up
-    unsigned fuel = 60000, inlines = 1500;
+    static unsigned const max_inlines = 1500;
+    unsigned fuel = 60000, inlines = max_inlines;
+    bool large = true;           // may expand definitions that are only small enough because they cast
+    bool enlarged = false;       // did so
+    // These must not use up what the rest needs.
+    void inlined() { if (!--inlines && enlarged) throw Unsupported(); }
     // In a long chain each definition calls the next one, and code for each would
     // contain all others. So a definition inside too many others is a call. Most
     // have a height of 32 at most and need no limit. Others count more. The height
