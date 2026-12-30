@@ -45,3 +45,15 @@ def slow : Nat → Nat → Nat
   | n + 1, a => slow n ((a * 31 + n) % 1000003)
 example : Nat.beq (cast80 (rfl : Nat = Nat) (slow 2000 1)) (slow 2000 1) = true := by decide +kernel
 example : Nat.beq (cast80 (rfl : Nat = Nat) (slow 2000 2)) 0 = false := by decide +kernel
+
+/-- Every structure takes its functions from the one before. The first one casts. -/
+structure Functions where
+  f : Nat → Nat
+  g : ∀ {α β : Type}, α = β → α → β
+def functions0 : Functions := ⟨cast0 (rfl : Nat = Nat), cast0⟩
+run_cmd
+  for i in [0:25] do
+    let last := mkIdent (.mkSimple s!"functions{i}")
+    Elab.Command.elabCommand (← `(def $(mkIdent (.mkSimple s!"functions{i + 1}")) : Functions := ⟨$(last).f, $(last).g⟩))
+example : Nat.beq (functions25.f (slow 2000 3)) 0 = false := by decide +kernel
+example : Nat.beq (functions25.g (rfl : Nat = Nat) (slow 2000 3)) 0 = false := by decide +kernel

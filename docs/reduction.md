@@ -38,12 +38,13 @@ subterm at a time.
   calls the next one, would appear again in the code of every entry, so a definition
   inside too many others becomes a call. Definitions that take types as arguments
   may nest deeper, because their code is better where the types are known. If they
-  also cast between these types, a call would decline, so they are always inlined.
+  also cast between these types, a call would decline, so their depth has no limit.
 - If a match or projection reduces a closed term, its components become closed
   terms too, which are evaluated once for all users. Lean produces long chains of
   such terms when it unrolls a loop itself. The translation of one term follows
   them only for a while, and for a shorter time once a type checker has translated
-  many terms.
+  many terms. Inside the branches of a match that is not decided yet, a projection of
+  a large closed term gets its own code at once, since all branches may need it.
 - A local function with several uses is expanded up to 64 times per unit and
   becomes a closure after that.
 - A recursor becomes a local recursive function over its major premise.

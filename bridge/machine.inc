@@ -572,6 +572,7 @@ struct Machine {
     // Small definitions are translated in place. Which ones does not affect
     // the result, only the shape and size of the code.
     bool casts = false; // a recursor with rule K was found, see `small`
+    unsigned nested = 0; // definitions around the one that `small` looks at
     bool small(expr const & e, unsigned & budget, bool recursion) {
         if (budget == 0) return false;
         --budget;
@@ -580,8 +581,9 @@ struct Machine {
             name const & n = const_name(e);
             if (auto const & info = fact(n).info; !casts && info && info->is_definition()) {
                 auto const & hints = info->get_hints();
-                if (hints.is_abbrev() || (hints.is_regular() && hints.get_height() <= Constant_::low)) {
+                if (nested < 500 && (hints.is_abbrev() || (hints.is_regular() && hints.get_height() <= Constant_::low))) {
                     check_system("blooded: compile", true);
+                    flet<unsigned> deeper(nested, nested + 1);
                     bool found = constant(n).casts_inside; // changes `casts`
                     casts = found;
                 }
@@ -1138,7 +1140,7 @@ struct Machine {
                 if (term) m.leisure -= std::min(m.leisure, c.spent);
             } } charge{*this, c, origin[g] == Term};
             // Lean unrolls loops into thousands of terms that contain each other.
-            if (charge.term && !leisure) { c.hurried = true; c.inlines = 100; }
+            c.hurried = charge.term && !leisure;
             if (attempt) { c.inlines = c.copies = 0; c.fuel = 400000; }
             finished.clear();
             parts.clear();

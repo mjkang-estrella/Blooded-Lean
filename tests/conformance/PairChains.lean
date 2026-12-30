@@ -31,6 +31,6 @@ run_cmd do
   for i in [0:size] do
     let k := i + (7 * i) % (size - i)
     let n := 3 * k + (if i % 5 == 0 then 1 else 0)
-    let some (.lit (.natVal v)) := (Kernel.whnf env {} (mkNatAdd (mkApp (mkConst (entry i)) (mkRawNatLit n)) (mkNatLit 1))).toOption
+    let some (.lit (.natVal v)) := (Kernel.whnf env {} (mkNatAdd (mkApp (mkConst (entry i)) (if i % 2 == 0 then mkRawNatLit n else mkNatLit n)) (mkNatLit 1))).toOption
       | throwError "no value"
     unless v == (if i % 5 == 0 then 0 else value k) + 1 do throwError "wrong value"

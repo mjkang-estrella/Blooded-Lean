@@ -30,6 +30,17 @@ def memory (n : Nat) : Nat × Nat :=
     (fun j => if j = i % 5 then s.2 + 1 else s.1 j, (s.1 (i % 3) + s.2) % 101)) (fun _ => 1, 5)
   (s.1 3, s.2)
 
+/-- A function that is only replaced under a condition. Both branches go on with the last one. -/
+structure Store where
+  last : Option Nat
+  read : Nat → Nat
+def request (i : Nat) : Option Nat := if i = 40 then some (i * 7) else none
+def store (n : Nat) : Option Nat × Nat × Nat :=
+  let s := (List.range n).foldl (fun (s : Store) i => { last := request i, read := match request i with
+    | none => s.read
+    | some v => fun j => if j = i % 7 then v else s.read j }) ⟨none, fun x => x + 1⟩
+  (s.last, s.read 3, s.read 5)
+
 /-- A loop in a pair, behind a bound that takes many steps to reduce. The machine must see
 the loop and not build all pairs. -/
 def twice (x : Nat) : Nat := (x, x).1
@@ -45,3 +56,4 @@ example : constant 800 = (4, 820) := by kernel_rfl
 example : nested 300 = (3, 3) := by kernel_rfl
 example : memory 300 = (87, 13) := by kernel_rfl
 example : (loop (far (far (far (far 100000))))).1 1 = 1004 := by decide +kernel
+example : store 500 = (none, 4, 280) := by kernel_rfl

@@ -56,6 +56,18 @@ Compiler::Head Compiler::look(Block & b, Val const & v, std::vector<Val> & args)
     return h;
 }
 
+// Whether a projection of a closed term gets its own code. This ends long chains.
+// Also, all branches of a match can go on with the same state of an unrolled loop.
+bool Compiler::separate(expr const & whole, unsigned projections, bool applied, Mode mode) {
+    bool state = branches && mode != Mode::Peek && Machine::weigh(whole, large_state, nullptr) > large_state;
+    if (!state && projections <= (hurried ? 4 : 20)) return false;
+    if (!applied) return true;
+    // The code for a function that casts would not know the types.
+    expr const * f = &whole;
+    while (is_app(*f) || is_proj(*f) || is_mdata(*f)) f = is_app(*f) ? &app_fn(*f) : is_proj(*f) ? &proj_expr(*f) : &mdata_expr(*f);
+    return !is_constant(*f) || !m.constant(const_name(*f)).casts_inside;
+}
+
 Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed) {
     unsigned projections = 0; // of closed terms
     while (true) {
@@ -98,7 +110,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::Lambda: {
             if (args.empty()) return {Kind::Lambda, {-1, e, v.env, v.depth}};
             if (!functions.empty() && !conversion) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
-            Val a = !conversion && (inside || (projections && shares(args.back()))) ? ground(args.back(), false) : args.back();
+            Val a = inside && !conversion ? ground(args.back(), false) : args.back();
             args.pop_back();
             int env = extend(v.env, bind(b, a, binding_body(e)), v.depth);
             v = closure(binding_body(e), env);
@@ -178,7 +190,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             v = {-1, e, v.env, v.depth};
             std::vector<Val> inner;
             Val const whole = sub(proj_expr(e));
-            if (is_closed(whole) && !conversion && ++projections > (hurried ? 4 : 20))
+            if (is_closed(whole) && !conversion && separate(whole.e, ++projections, !args.empty(), mode))
                 return {Kind::Proj, {-1, update_proj(e, whole.e), -1, v.depth}, nullptr, true};
             Head h = look(b, whole, inner);
             if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
@@ -387,6 +399,7 @@ void Compiler::branch(Block & b, Recursor const & r, Rule const & rule_value, Va
         std::vector<Val> fields;
         for (unsigned i = 0; i < r.rules[j].fields; ++i)
             fields.push_back(variable(runtime(b, local_operand(b.fresh(), r.nat))));
+        flet<unsigned> deeper(branches, branches + 1);
         tail(b, rule_value(j, fields), rest);
         b.reset(mark);
     }

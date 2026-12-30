@@ -165,15 +165,17 @@ struct Compiler {
     // contain all others. So a definition inside too many others is a call. Most
     // have a height of 32 at most and need no limit. Others count more. The height
     // of abbreviations is unknown. A definition with types as arguments has better
-    // code where these are known, so it can nest deeper. If it also casts, a call
-    // could not decide these casts, so there is no limit.
+    // code where these are known, so it can nest deeper, and so can the instances
+    // that it uses. If it also casts, a call could not decide these casts, so there
+    // is no limit.
     static unsigned const max_height = Constant_::low, max_depth = 64;
     static unsigned weight(Constant_ const & info) {
         return info.casts ? 0 : info.height <= max_height || info.height == ~0u || info.generic ? 1 : 8;
     }
     static bool too_deep(Val const & v, Constant_ const & info) {
         if (info.height <= max_height || info.casts) return false;
-        return v.depth >= max_depth + max_height * (info.height == ~0u ? 3 : info.generic ? 1 : 0);
+        bool abbreviation = info.height == ~0u, instance = abbreviation && (info.generic || !info.arity);
+        return v.depth >= max_depth + max_height * (instance ? 3 : abbreviation || info.generic ? 1 : 0);
     }
     unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
     unsigned long spent = 0;
@@ -185,6 +187,8 @@ struct Compiler {
     // grown by a number of copies, and become closures after that.
     std::map<std::pair<object *, int>, int> functions;
     unsigned copies = 64;
+    unsigned branches = 0;       // of undecided matches around the code in progress
+    static constexpr size_t large_state = 256;
     // Bindings of calls that have an operand somewhere, by term and environment.
     struct CallHash { size_t operator()(std::pair<int, expr> const & k) const { return hash(k.second) * 31 + k.first; } };
     std::unordered_map<std::pair<int, expr>, int, CallHash> calls;
@@ -300,6 +304,7 @@ struct Compiler {
         if (mentions_open(v.e, 0, v.env, budget) || (!budget && !large)) return v;
         if (budget) return {-1, replace(v.e, [&](expr const & t, unsigned offset) {
             if (get_loose_bvar_range(t) <= offset) return some_expr(t);
+            check_stack("blooded: compile"); // `replace` has no limit for the depth
             if (!is_bvar(t)) return none_expr();
             Val const & w = lookup(v.env, bvar_idx(t).get_small_value() - offset);
             return some_expr(w.bind >= 0 || w.env >= 0 ? *unknown_type : w.e);
@@ -316,16 +321,6 @@ struct Compiler {
             } else values.push_back(w.e);
         }
         return {-1, instantiate(v.e, values.size(), values.data()), -1, v.depth};
-    }
-    // Whether a closed computation takes part in an open term. If only numbers and
-    // functions do, the term is one of many calls that can use the same code.
-    bool shares(Val const & v) const {
-        unsigned range = v.env < 0 ? 0 : get_loose_bvar_range(v.e), i = 0;
-        for (int env = v.env; i < range && env >= 0; ++i, env = envs[env].parent) {
-            Val const & w = envs[env].value;
-            if (is_closed(w) && (is_app(w.e) || is_proj(w.e) || is_let(w.e)) && has_loose_bvar(v.e, i)) return true;
-        }
-        return false;
     }
     // Quick answer for terms with a long environment. The types of variables
     // do not count, no value and no conversion test depends on them.
@@ -435,6 +430,7 @@ struct Compiler {
     Head expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed = nullptr);
     // The head of the major premise of a match or projection.
     Head look(Block & b, Val const & v, std::vector<Val> & args);
+    bool separate(expr const & whole, unsigned projections, bool applied, Mode mode);
     // Conversion, see convert.inc.
     Head view(Block & b, Val v, std::vector<Val> & args);
     Offset offset(Block & b, Val v);

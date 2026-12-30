@@ -21,7 +21,7 @@ modes = ("original", "shadow", "blood")
 stuck = {"OperandOrder", "InvalidCastBinders", "InvalidStuckCast", "InvalidStuckNatBool", "InvalidStuckOpaque", "InvalidStuckPropext"}
 partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque", "QuotCast", "RawRec",
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
-                   "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
+                   "Declines", "DeepComponents", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
                    "InvalidKnownShape", "CastCost", "InvalidCastScope",
                    "InvalidResidueLimits", "SharedAdd", "InvalidRefusedPower", "ForeignString",
                    "NativeNames"}
@@ -35,14 +35,18 @@ refused = {"InvalidRefusedPower"}
 shared = {"Tables"}
 # Counters with a limit, for programs where a poor translation repeats code or work.
 limits = {"Chains": ("steps", 300_000_000), "CastChains": ("steps", 200_000_000), "LetChains": ("steps", 5_000_000),
-          "LetMatch": ("steps", 200_000), "SharedOperands": ("host_ops", 500), "Unrolled": ("steps", 700_000_000),
-          "GenericChains": ("steps", 3_000_000), "PairChains": ("steps", 300_000_000)}
+          "LetMatch": ("steps", 200_000), "SharedOperands": ("host_ops", 500), "Unrolled": ("steps", 600_000_000),
+          "GenericChains": ("steps", 3_000_000), "PairChains": ("steps", 300_000_000),
+          "ManyTerms": ("steps", 200_000_000)}
+# The size of thread stacks in KiB.
+stacks = {"DeepComponents": 1024}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLOODED_")}
     env.update(BLOODED_KERNEL=mode, BLOODED_PROFILE="1", BLOODED_CACHE=cache)
-    return subprocess.run([exe, "-j2", source], env=env, cwd=root, text=True, capture_output=True, timeout=limit)
+    stack = [f"--tstack={stacks[source.stem]}"] if source.stem in stacks else []
+    return subprocess.run([exe, "-j2", *stack, source], env=env, cwd=root, text=True, capture_output=True, timeout=limit)
 
 
 def check(source, cache="standard", renamed=False):
