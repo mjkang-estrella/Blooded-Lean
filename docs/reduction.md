@@ -45,8 +45,10 @@ subterm at a time.
   them only for a while, and for a shorter time once a type checker has translated
   many terms. Inside the branches of a match that is not decided yet, a projection of
   a large closed term gets its own code at once, since all branches may need it.
-- A local function with several uses is expanded up to 64 times per unit and
-  becomes a closure after that.
+  A short function is an exception, for instance one from a record. A call would
+  suspend arithmetic that the code can do at once.
+- Local functions with several uses are expanded, up to 64 times in total per unit,
+  and become closures after that.
 - A recursor becomes a local recursive function over its major premise.
   Lambdas shared by all step functions become extra parameters. A fold with an
   accumulator is a loop without closures.
@@ -70,6 +72,13 @@ subterm at a time.
   that two terms agree without computing them, so such a comparison gets a limited
   number of steps. Code that runs after a comparison relies on its result and does
   not repeat it.
+- The code of a function that is not expanded does not know the types that its
+  arguments have at a call, so a cast between them would decline. Definitions that
+  take types as arguments and cast along an equation between types are therefore
+  expanded up to 1,000 nodes. The limit for others is 40, or 300 for abbreviations.
+  It holds for all if the large definitions would use up what the rest of a unit
+  needs. In terms, which run only once, a type checker expands few large definitions.
+  A function from a record that is applied to a type does not become a call.
 - `(x >>> k) &&& m` reads a few bits without building the shifted number.
   Products and powers under `% m` are reduced early. Bounds on the exponents and
   the number of factors keep the exact value below Lean's size limit for numerals.
@@ -79,7 +88,7 @@ subterm at a time.
 
 Proofs that compute tend to use the same definitions, so translations outlive the
 type checker. The next checker takes over an idle machine with its code and
-constants, but without values. Another environment can use the same name for
+constants, but without the values of terms. Another environment can use the same name for
 something else, for instance `_example.match_1`. Every unit therefore keeps a list
 of the constants that its translation looked at, and a checker uses the unit only
 after it found the same objects in its own environment. A single difference
@@ -105,10 +114,10 @@ one pass and with vector instructions. A long result of a shift is not written
 out. The next operation reads the original digits at their new position, so
 `(x >>> k) ||| y` costs one pass instead of two. Multiplication, division and
 remainder by a power of two become shifts and masks. Remainders by a divisor
-below 2⁶⁰ fold the digits in Blood, four lanes at a time for long numbers. Short
-products and quotients by one word also stay in Blood. Others and powers go to GMP
-through the [bridge](../bridge/machine.inc). Results of 256 digits of 64
-bits or more live in an area that the collector never moves. A small table keeps
+below 2⁶⁰ fold the digits in Blood, four lanes at a time for long numbers if the
+divisor is below 2⁵⁶. Short products and quotients by one word also stay in Blood.
+Others and powers go to GMP through the [bridge](../bridge/machine.inc). Results of
+256 digits of 64 bits or more live in an area that the collector never moves. A small table keeps
 recent operands and results of these slow operations, because a proof often
 computes the same power or greatest common divisor in every step.
 
@@ -146,16 +155,19 @@ the kernel then starts from the original term with the heartbeats it had before.
 A successful run costs one heartbeat per sixteen instructions. Lean charges
 nothing for long arithmetic and may see that the two sides of a cast agree without
 computing them. Time spent on these, on translation and on collections counts
-against the machine, but costs no heartbeats, and neither does anything in shadow
-mode. A run that would exceed the heartbeats left declines. A checker whose runs
-spend too much time on comparisons for casts stops using the machine.
+against the machine, but costs no heartbeats. A run that would exceed the heartbeats
+left declines. In shadow mode only Lean's own reduction costs heartbeats. The
+elaborator has a second limit, for the allocations of its thread. Those of a run do
+not count there. A checker whose runs spend too much time on comparisons for casts
+stops using the machine.
 
 Lean and the machine recognize repeated calls in different ways, and a program can
 take exponential time in one of them only. If a run takes longer than a tenth of
 a second, Lean's own reduction gets a small number of heartbeats to finish the same
-term, and again each time the run has taken twice as long. This costs a few percent
-of the time. If Lean finishes, its value counts, and the checker stops using the
-machine, because the next terms tend to be of the same kind.
+term, and again each time the run has taken twice as long, up to 80 seconds. This
+costs a few percent of the time. If Lean finishes, its value and its heartbeats
+count, and the checker stops using the machine, because the next terms tend to be of
+the same kind.
 
 After a decline the machine turns everything under evaluation back into
 suspensions, so finished work stays available to the next term. If a collection

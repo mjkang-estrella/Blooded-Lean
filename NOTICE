@@ -5,7 +5,9 @@ small_operation in BLean (Apache License 2.0). The rest is local.
 https://github.com/querygraph/blean/blob/bccef604228d471ac95bc7340c908374f130a11d/kernel/natural.blood
 BLean includes software adapted from Lean 4.
 
-patches/lean-4.33.1.patch modifies Lean 4's kernel/type_checker.cpp.
+patches/lean-4.33.1.patch modifies these files of Lean 4: type_checker.cpp,
+instantiate.cpp, abstract.cpp, replace_fn.cpp and expr_eq_fn.cpp in kernel, and
+library/module.cpp.
 https://github.com/leanprover/lean4/tree/819816b2e0a3bf405af45ae5c7af2491d8f5bee6
 Copyright (c) 2013-14 Microsoft Corporation. All rights reserved.
 Author: Leonardo de Moura

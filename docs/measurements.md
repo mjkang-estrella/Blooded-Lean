@@ -7,23 +7,30 @@ with other work. Treat small differences as noise.
 ## What the counters mean
 
 Set `BLOODED_PROFILE=1` to print counters on stderr at process exit.
-Leave the variable unset for timings. The added atomics affect the hot path.
+The counters change once per run, collection or unit of code and cost little.
+`suite.py` always sets the variable for the builds of this project, so its times
+include them. Leave it unset for other timings.
 
 - `checks` and `check_ns` count calls to `type_checker::check` and sum their
   inclusive elapsed nanoseconds across threads. This excludes work outside
   those calls and may overlap other checks. It does not measure time in Blood.
-- `delegated` counts terms whose value came from the machine in blood mode.
+- `delegated` counts runs of the machine that gave a value in blood mode.
   `compared` and `mismatches` count comparisons and disagreements in shadow mode.
-- `declined` counts terms returned to Lean. `traps` counts runtime errors in
-  Blood and results that the bridge could not interpret. The second
-  should always be zero.
-- `steps` counts instructions. `host_ops` counts operations on long numbers
-  that leave the machine's main loop. `units` and `code_words` describe the translated code.
-- `outrun` counts runs that Lean's own reduction finished sooner. `reused` counts
+- `declined` counts runs without a result, after which Lean reduces the term. If a
+  type checker has stopped using the machine, its further terms are not counted.
+- `traps` counts runtime errors in Blood and threads that its runtime did not
+  accept. It should always be zero.
+- `steps` measures the work of the machine in units of one instruction. It includes
+  charges for translation, collections, searches and long numbers. `host_ops`
+  counts operations on long numbers that leave the machine's main loop. `units` and
+  `code_words` describe the translated code.
+- `outrun` counts runs that Lean's own reduction finished sooner. They are part of
+  `delegated` or `compared`, but the value is Lean's. `reused` counts
   units of code that another type checker had translated before, and `stale` counts
   machines given up because a name now refers to something else.
 - `collections`, `copied_words` and `heap_peak_words` describe the heap. The peak
-  is the largest heap of one type checker in 8-byte words.
+  is the largest number of 8-byte words in use at the start of a collection, or zero
+  if there was none.
 
 `BLOODED_DEBUG=1` prints the reason for each declined term.
 
@@ -49,9 +56,11 @@ and copy its executable to `.build/baseline-1459aa2`.
 [141 proofs](../benchmarks/results/2026-12-30-proofs.jsonl) of formal-conjectures
 statements were checked once with each build. These are all verified proofs at hand
 whose imports were built. All verdicts and messages agree. The new build is commit
-`ee58b9c`. The later commits `857dca9`, `a45290d` and `908b166` make rare terms faster.
-On 125 of these proofs each of them alters the number of processor instructions by less
-than 0.03% in total and by 0.5% at most.
+`ee58b9c`. The later changes to the bridge, up to `1fff677`, make rare terms faster.
+Counted once on 125 of these proofs, they add 0.04% to the number of processor
+instructions in total and at most 0.6% to that of any proof. Repeated counts of the
+same build differ by as much. One proof, in which 424 runs ended without a result,
+now has a single one of them.
 
 | | Official Lean | `1459aa2` | `ee58b9c` |
 | --- | ---: | ---: | ---: |
@@ -63,8 +72,8 @@ than 0.03% in total and by 0.5% at most.
 Compared with official Lean, 50 of the 120 proofs need less than half of the CPU
 time and 29 save between 9% and 50%. The median speedup is 1.37, the largest
 21.6. The 20 proofs that only the new build finished took it 6 to 122 s. The last
-one takes about 290 s alone and ran out of time next to others. The machine declined
-515 terms of 717,476.
+one takes about 290 s alone and ran out of time next to others. Of 717,476 runs of
+the machine 515 ended without a result.
 
 Ten proofs of 8 to 47 s took 10 to 21% more CPU time than with official Lean.
 Counted again with `a45290d`, all of them need 3 to 17% fewer instructions, so this
@@ -74,7 +83,7 @@ is noise from the shared machine.
 ran four times, one at a time. They took 185 s of CPU time with `857dca9`, 202 s with
 official Lean and 199 s with `1459aa2`. The speedup over official Lean lies between
 0.95 and 1.19. The proof at 0.95 needs 7% fewer instructions than with official
-Lean. Peak memory is the same within 1%.
+Lean. Peak memory is the same within 1.3%.
 
 ### Ordinary Mathlib files
 
@@ -126,8 +135,8 @@ Its time includes extra checks and profiling. Use the unmodified stock run
 for the independent verdict.
 
 [All runs](../benchmarks/results/2026-12-30-a038098.jsonl) exited successfully.
-Three builds of the abstract machine, `ee58b9c`, `857dca9` and `a45290d`, ran in
-alternating order of the modes. The table shows medians and ranges for them and
+Six builds of the abstract machine, from `ee58b9c` to `1fff677`, ran at different times
+of the day next to other work. The table shows medians and ranges for them and
 single runs for the others. An
 [earlier series](../benchmarks/results/2026-12-29-a038098-full.json) took 1,612 s
 with official Lean and 1,494 s with `1459aa2`.
@@ -136,13 +145,13 @@ with official Lean and 1,494 s with `1459aa2`.
 | --- | ---: | ---: | ---: | ---: |
 | Official Lean | 1 | 1,688 | 1,660 | 14.0 |
 | `1459aa2`, blood | 1 | 1,440 | 1,438 | 12.3 |
-| Abstract machine, blood | 10 | 65 (56 to 99) | 74 (67 to 110) | 7.3 |
+| Abstract machine, blood | 17 | 71 (56 to 99) | 82 (67 to 110) | 7.3 |
 | Abstract machine, compact cache | 9 | 65 (58 to 133) | 77 (68 to 143) | 7.3 |
 
-Audits of `857dca9` and `a45290d` compared 9,182 results each without a mismatch, trap
-or decline, and found the three expected axioms. The compact cache no longer saves
-memory here, because Lean's own reduction, which filled the caches, has little left
-to do.
+Audits of six builds, `857dca9`, `a45290d`, `7830bae`, `20804ed`, `19212be` and
+`1fff677`, compared 9,182 results each without a mismatch, trap or decline, and found
+the three expected axioms. The compact cache no longer saves memory here, because
+Lean's own reduction, which filled the caches, has little left to do.
 
 ## Compare separate builds
 

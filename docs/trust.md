@@ -8,7 +8,7 @@ original source and trusted imports.
 
 In `shadow` mode the machine only observes. Each of its results is compared with
 Lean's normal form, a disagreement is reported and counted, and the kernel goes on
-as if the machine did not exist. The default mode `original` never starts it.
+with its own result. The default mode `original` never starts it.
 
 The [substitutions in C++](../bridge/replace.hpp) follow the same modes. In `blood`
 mode the kernel and the elaborator rely on them. In `shadow` mode every result is
@@ -28,8 +28,11 @@ constant. The points that need care are listed here.
 - **Standard types.** Literals, `Nat.rec` and the primitive operations agree only
   for the usual `Nat` and `Bool`. The machine checks both declarations first,
   and lets Lean confirm the equations of `Nat.add`, `Nat.sub` and `Nat.mod` that
-  it applies to variables. It does so again for every type checker, because the
-  same definition can mean something else in another environment. A primitive
+  it applies to variables. It looks at both declarations again for every type checker,
+  because the same name can mean something else in another environment. The
+  equations hold for all environments with the same table of imported constants, if
+  that table has the three operations, since imported constants refer only to
+  imported ones. Otherwise Lean confirms them for every type checker too. A primitive
   operation must have no universe parameters, as in Lean's kernel. A string literal
   declines unless `String` is an inductive type.
 - **Compiled code.** Lean's kernel runs compiled code for `Lean.reduceBool` and
@@ -76,7 +79,9 @@ constant. The points that need care are listed here.
   lookups go through one function that records them, and another checker uses the
   code only if each name still refers to the same object, or is still missing. The
   machine keeps these objects alive, so an address cannot refer to something new.
-  Values do not outlive the checker, not even those of closed parts of the code.
+  Values do not outlive the checker, not even those of closed parts of the code. The
+  one exception is the table of recent operations on long numbers. Its entries depend
+  on nothing but the operation and its operands.
   A machine moves to another thread only after all Lean objects it holds were
   marked for atomic reference counts.
 - **Unmapped files.** Objects of an imported file have no reference count, and
