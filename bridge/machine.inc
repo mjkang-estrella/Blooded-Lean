@@ -313,6 +313,10 @@ struct Machine {
     Word work = 0;                   // steps charged for translation
     static constexpr unsigned long first_leisure = 1000000;
     unsigned long leisure = first_leisure; // nodes to translate in terms before the limits get low
+    // Nodes to translate in terms that expand large definitions. Terms run once, so
+    // a call is better, unless the definition casts.
+    static constexpr unsigned long first_effort = 20000;
+    unsigned long effort = first_effort;
     Word aside = 0;                  // part of st[6] for translation, collections and GMP
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
 
@@ -458,7 +462,7 @@ struct Machine {
         st[4] = 1;
         std::fill(regs.begin(), regs.end(), 1);
         kept = trial_cost = 0;
-        leisure = first_leisure;
+        leisure = first_leisure; effort = first_effort;
         credit = first_credit; cast_credit = first_cast_credit;
         work = aside = since = lost = 0;
         return true;
@@ -1161,10 +1165,11 @@ struct Machine {
             struct Charge { Machine & m; Compiler & c; bool term; ~Charge() {
                 m.work += steps_per_node * c.spent;
                 if (term) m.leisure -= std::min(m.leisure, c.spent);
+                if (term && c.enlarged) m.effort -= std::min(m.effort, c.spent);
             } } charge{*this, c, origin[g] == Term};
             // Lean unrolls loops into thousands of terms that contain each other.
             c.hurried = charge.term && !leisure;
-            c.large = expand == Large && !c.hurried;
+            c.large = expand == Large && (!charge.term || effort);
             if (expand == Nothing) { c.inlines = c.copies = 0; c.fuel = 400000; }
             finished.clear();
             parts.clear();
@@ -1174,6 +1179,8 @@ struct Machine {
                     address = info.op != None || info.kind != Constant_::Definition
                         ? c.wrapper(const_name(e), info, arity) : c.compile(info.value, arity);
                 } else address = c.compile(e, arity);
+                // Large definitions must not use up what the rest needs.
+                if (c.enlarged && c.exhausted()) throw Unsupported();
                 break;
             } catch (Unsupported &) {
                 address = 0;

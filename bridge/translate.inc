@@ -170,7 +170,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
                 if (args.size() >= info.arity && inlines && ((info.inlined && (large || !info.large) && (conversion || !too_deep(v, info))) ||
                         std::any_of(args.begin(), args.end(), [&](Val & a) { return unfinished(b, a); }))) {
                     enlarged |= info.large;
-                    inlined();
+                    --inlines;
                     v = {-1, m.instance(info, e), -1, v.depth + weight(info)};
                     continue;
                 }
@@ -214,7 +214,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             }
             if (rule < 0 || static_cast<size_t>(rule) >= r.rules.size() || r.rules[rule].fields != fields.size() ||
                 uses_recursion(r, fixed.data() + r.params + r.motives) || !inlines) return {Kind::Case, v, &info};
-            inlined();
+            --inlines;
             args.resize(args.size() - info.arity);
             v = apply_rule(*this, r, rule, fixed, fields);
             continue;
@@ -524,7 +524,7 @@ std::optional<Val> Compiler::constructor(Block & b, Val v) {
 // over it alone. Everything else is poisoned. Touching it abandons the attempt.
 std::optional<Val> Compiler::split(Block & b, Head const & h, std::vector<Val> const & args, name const & s, unsigned index) {
     Recursor const & r = *h.info->rec;
-    if (r.k || args.size() != h.info->arity || failures >= 6) return {};
+    if (r.k || args.size() != h.info->arity || failures >= max_failures) return {};
     auto const & info = m.fact(s).info;
     if (!info || !info->is_inductive() || length(info->to_inductive_val().get_cnstrs()) != 1) return {};
     Constant_ const & ctor = m.constant(head(info->to_inductive_val().get_cnstrs()));

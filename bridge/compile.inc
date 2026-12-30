@@ -161,13 +161,12 @@ struct Compiler {
     std::vector<Binding> bindings;
     struct Loop { name rec; std::vector<Val> minors; Block * block; int self; };
     std::vector<Loop> loops;
+    static unsigned const max_failures = 6;
     unsigned failures = 0; // split loops given up
     static unsigned const max_inlines = 1500;
     unsigned fuel = 60000, inlines = max_inlines;
     bool large = true;           // may expand definitions that are only small enough because they cast
     bool enlarged = false;       // did so
-    // These must not use up what the rest needs.
-    void inlined() { if (!--inlines && enlarged) throw Unsupported(); }
     // In a long chain each definition calls the next one, and code for each would
     // contain all others. So a definition inside too many others is a call. Most
     // have a height of 32 at most and need no limit. Others count more. The height
@@ -195,6 +194,8 @@ struct Compiler {
     std::map<std::pair<object *, int>, int> functions;
     unsigned copies = 64;
     unsigned branches = 0;       // of undecided matches around the code in progress
+    // Whether later code of the unit had to do without something.
+    bool exhausted() const { return !inlines || !copies || !conversions || failures >= max_failures; }
     static constexpr size_t large_state = 256;
     // Bindings of calls that have an operand somewhere, by term and environment.
     struct CallHash { size_t operator()(std::pair<int, expr> const & k) const { return hash(k.second) * 31 + k.first; } };
