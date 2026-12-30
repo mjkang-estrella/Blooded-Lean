@@ -42,6 +42,8 @@ struct Constant_ {
     bool inlined = false, casts = false; // a small definition, one that casts between types it takes as arguments
     bool generic = false;      // a definition that takes types as arguments
     bool casts_inside = false; // the same for any types, also in definitions that it expands
+    bool retypes = false;      // and along an equation between types
+    bool large = false;        // expanded only for this reason
     unsigned height = 0; // definitions with a larger one unfold first
     static constexpr unsigned low = 32;
     expr value;
@@ -422,7 +424,8 @@ struct Compiler {
     Head expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed = nullptr);
     // The head of the major premise of a match or projection.
     Head look(Block & b, Val const & v, std::vector<Val> & args);
-    bool separate(expr const & whole, unsigned projections, bool applied, Mode mode);
+    bool separate(expr const & whole, unsigned projections, Mode mode);
+    bool is_type(Val const & v);
     bool short_function(Block & b, Val & v, std::vector<Val> & args);
     // Conversion, see convert.inc.
     Head view(Block & b, Val v, std::vector<Val> & args);

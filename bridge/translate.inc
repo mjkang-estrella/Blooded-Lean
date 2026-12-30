@@ -65,12 +65,22 @@ static expr const & origin(expr const & e) {
 }
 // Whether a projection of a closed term gets its own code. This ends long chains.
 // Also, all branches of a match can go on with the same state of an unrolled loop.
-bool Compiler::separate(expr const & whole, unsigned projections, bool applied, Mode mode) {
-    // The code for a function that casts would not know the types.
-    expr const & f = origin(whole);
-    if (applied && (m.typed || (is_constant(f) && m.constant(const_name(f)).casts_inside))) return false;
+bool Compiler::separate(expr const & whole, unsigned projections, Mode mode) {
     return projections > (hurried ? 4 : 20) ||
         (branches && mode != Mode::Peek && Machine::weigh(whole, large_state, nullptr) > large_state);
+}
+// Whether v is clearly a type or a family of types.
+bool Compiler::is_type(Val const & v) {
+    if (v.bind >= 0 || is_junk(v)) return false;
+    expr const * e = &v.e;
+    while (is_lambda(*e) || is_mdata(*e)) e = is_lambda(*e) ? &binding_body(*e) : &mdata_expr(*e);
+    if (is_sort(*e) || is_pi(*e)) return true;
+    expr const & f = get_app_fn(*e);
+    if (!is_constant(f)) return false;
+    auto const & info = m.fact(const_name(f)).info;
+    if (!info) return false;
+    expr const & sort = Machine::codomain(info->get_type());
+    return is_sort(sort) && !is_zero(sort_level(sort));
 }
 // The function that such a projection gives, if it is short. Its code is better
 // where the arguments are known. The step of an unrolled loop is not reduced for this.
@@ -157,7 +167,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             }
             switch (info.kind) {
             case Constant_::Definition:
-                if (args.size() >= info.arity && inlines && ((info.inlined && (conversion || !too_deep(v, info))) ||
+                if (args.size() >= info.arity && inlines && ((info.inlined && !(info.large && hurried) && (conversion || !too_deep(v, info))) ||
                         std::any_of(args.begin(), args.end(), [&](Val & a) { return unfinished(b, a); }))) {
                     --inlines;
                     v = {-1, m.instance(info, e), -1, v.depth + weight(info)};
@@ -214,7 +224,9 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             v = {-1, e, v.env, v.depth};
             std::vector<Val> inner;
             Val const whole = sub(proj_expr(e));
-            if (is_closed(whole) && !conversion && separate(whole.e, ++projections, !args.empty(), mode)) {
+            // The code for a function that casts would not know the types.
+            if (is_closed(whole) && !conversion && separate(whole.e, ++projections, mode) &&
+                    std::none_of(args.begin(), args.end(), [&](Val const & a) { return is_type(a); })) {
                 v = {-1, update_proj(e, whole.e), -1, v.depth};
                 if (short_function(b, v, args)) continue;
                 return {Kind::Proj, v, nullptr, true};

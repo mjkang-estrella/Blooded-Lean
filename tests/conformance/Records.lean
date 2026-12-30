@@ -2,6 +2,7 @@ import Lean
 
 /-! Loops that take functions from a closed record. The code for a large record can be shared,
 but short functions should not become calls, and casts need the types of their arguments.
+The same holds for casts in definitions that are too large to expand otherwise.
 `scripts/test.py` has a limit for the steps. -/
 set_option maxRecDepth 100000
 
@@ -16,7 +17,7 @@ structure Ops where
   conv : ∀ {α β : Type}, α = β → α → β := fun h a => h ▸ a
 abbrev large : List Nat := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
   25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
-def make (table : List Nat) (conv : ∀ {α β : Type}, α = β → α → β) : Ops :=
+abbrev make (table : List Nat) (conv : ∀ {α β : Type}, α = β → α → β) : Ops :=
   { table, conv, dec := fun a b => Nat.decLe a b }
 
 def fib : Nat → Nat → Nat
@@ -51,9 +52,9 @@ def viaFunction : Nat → Nat → Nat
 def viaMatch : Nat → Nat → Nat
   | 0, x => x
   | n + 1, x =>
-    let o := match large with
+    let o := match [1, 2] with
       | [] => make [] (fun h a => h ▸ a)
-      | t => make t (fun h a => h ▸ a)
+      | _ => make large (fun h a => h ▸ a)
     viaMatch n (o.conv (rfl : Nat = Nat) (x * 31 + n) % 1000003)
 def viaChain : Nat → Nat → Nat
   | 0, x => x
@@ -72,12 +73,35 @@ def viaChain : Nat → Nat → Nat
     let a : Ops := { a with table := [21] }; let a : Ops := { a with table := [22] }
     viaChain n (a.conv (rfl : Nat = Nat) (x * 31 + n) % 1000003)
 
+-- These take types and cast between them, along equations that the caller knows.
+def convert (α β : Type) (h : α = β) (n : Nat) (a : α) (f : β → Nat → β) : β :=
+  match n % 7 with
+  | 0 => f (h ▸ a) (n * 3 + 1)
+  | 1 => f (f (h ▸ a) (n * 5 + 2)) (n / 3)
+  | 2 => f (h ▸ a) (n * 7 + 3)
+  | 3 => f (f (h ▸ a) (n * 11 + 4)) (n / 5)
+  | 4 => f (h ▸ a) (n * 13 + 5)
+  | 5 => f (f (h ▸ a) (n * 17 + 6)) (n / 7)
+  | _ => h ▸ a
+def converts : Nat → Nat → Nat
+  | 0, x => x
+  | n + 1, x => converts n (convert Nat Nat rfl n x fun a b => (a * 31 + b) % 1000003)
+theorem halves (n : Nat) : 2 * (n / 2) + n % 2 = n := Nat.div_add_mod n 2
+def digit {motive : Nat → Type} (zero : motive 0) (step : ∀ n b, motive n → motive (2 * n + b))
+    (n : Nat) (rest : motive (n / 2)) : motive n :=
+  if h : n = 0 then congrArg motive h.symm ▸ zero else congrArg motive (halves n) ▸ step (n / 2) (n % 2) rest
+def digits : (fuel n : Nat) → (fun _ : Nat => Nat) n
+  | 0, _ => 0
+  | k + 1, n => digit (motive := fun _ => Nat) 0 (fun n b s => (s * 7 + 3 * n + b) % 1000003) n (digits k (n / 2))
+
 example : Nat.beq (fib 16 16) 987 = true := by decide +kernel
 example : Nat.beq (count 20000 1 1) 60002 = true := by decide +kernel
 example : Nat.beq (powers 40 1) 2302597063562576390 = true := by decide +kernel
 example : Nat.beq (viaFunction 500 1) 57058 = true := by decide +kernel
 example : Nat.beq (viaMatch 500 1) 57058 = true := by decide +kernel
 example : Nat.beq (viaChain 200 1) 842343 = true := by decide +kernel
+example : Nat.beq (converts 500 1) 726508 = true := by decide +kernel
+example : Nat.beq (digits 400 (3 ^ 200)) 73915 = true := by decide +kernel
 -- One proof with several terms: the later ones need the types, the first one does not.
 theorem together : (Nat.beq (fib 14 14) 377 && Nat.beq (viaMatch 200 1) 842343 && Nat.beq (viaChain 100 1) 868835) = true := by
   decide +kernel
