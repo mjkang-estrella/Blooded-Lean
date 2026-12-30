@@ -14,10 +14,11 @@
 - [x] Test injected wrong results and traps.
 - [x] Replay the [complete A038098 H3 file](docs/measurements.md#complete-a038098-h3-file)
       against its prebuilt imports.
+- [x] [Measure](docs/measurements.md#official-lean-1459aa2-and-the-abstract-machine) 141 proofs
+      and 55 Mathlib files against official Lean and commit `1459aa2`.
 
 ## Next
 
-- [ ] Measure large proofs against official Lean and commit `1459aa2`.
 - [ ] Recursion on accessibility proofs that cannot be erased, and string order.
 - [ ] Study terms with free variables, where Lean's own reduction still runs.
 

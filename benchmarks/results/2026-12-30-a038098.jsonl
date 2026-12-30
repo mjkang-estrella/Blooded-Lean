@@ -1,0 +1,29 @@
+{"build": "ee58b9c", "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03", "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e", "binary_sha256": "c034a049b0e5abe66a420c26ff94c7fd3e9d536228c6990fa55eaf787f0b87d3", "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 89.256, "user_s": 78.957, "system_s": 4.907, "max_rss_kib": 7620492}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 64.965, "user_s": 72.218, "system_s": 4.432, "max_rss_kib": 7606652}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 85.175, "user_s": 70.529, "system_s": 25.8, "max_rss_kib": 7627412}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 94.335, "user_s": 74.939, "system_s": 25.215, "max_rss_kib": 7600904}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 99.22, "user_s": 75.472, "system_s": 34.319, "max_rss_kib": 7597896}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 132.61, "user_s": 71.888, "system_s": 71.29, "max_rss_kib": 7618880}
+{"build": "official", "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03", "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e", "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"}
+{"mode": "stock", "threads": 2, "exit": 0, "wall_s": 1688.009, "user_s": 1626.562, "system_s": 32.951, "max_rss_kib": 14635540}
+{"build": "1459aa2", "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03", "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e", "binary_sha256": "18e31eb5e0ad6cb84b3d3a2fc5442dc8aeb05f69c1d84acf8d89b2ae0d3a48e5", "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 1440.228, "user_s": 1422.124, "system_s": 16.089, "max_rss_kib": 12859484}
+{"build": "ee58b9c", "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03", "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e", "binary_sha256": "c034a049b0e5abe66a420c26ff94c7fd3e9d536228c6990fa55eaf787f0b87d3", "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 60.535, "user_s": 62.014, "system_s": 7.23, "max_rss_kib": 7609612}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 60.481, "user_s": 66.685, "system_s": 4.235, "max_rss_kib": 7613908}
+{"build": "857dca9", "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03", "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e", "binary_sha256": "abd965f840a35050a666fdbcd67b814f9f8c40d2cf9669ea858758f8618a9153", "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 61.676, "user_s": 65.542, "system_s": 6.057, "max_rss_kib": 7631032}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 60.43, "user_s": 66.822, "system_s": 4.154, "max_rss_kib": 7619200}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 57.852, "user_s": 63.835, "system_s": 3.814, "max_rss_kib": 7615020}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 68.929, "user_s": 67.62, "system_s": 7.883, "max_rss_kib": 7609548}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 56.446, "user_s": 62.913, "system_s": 3.86, "max_rss_kib": 7616780}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 59.191, "user_s": 65.781, "system_s": 3.988, "max_rss_kib": 7618192}
+{"mode": "audit", "threads": 2, "exit": 0, "wall_s": 1621.983, "user_s": 1610.707, "system_s": 16.031, "max_rss_kib": 15619704, "axioms": ["propext", "Classical.choice", "Quot.sound"], "profile": {"checks": 3096, "check_ns": 1261898356203, "delegated": 0, "compared": 9182, "declined": 0, "traps": 0, "mismatches": 0, "steps": 9965796879, "units": 12918, "code_words": 276127, "collections": 7310, "copied_words": 371254010, "heap_peak_words": 1048576, "host_ops": 18776289, "outrun": 0, "reused": 42903, "stale": 0}}
+{"build": "a45290d", "proof_sha256": "9a012298cd4d18a6f5e08ae3123315077b140a1ffd448105b055dd7779ffcf03", "reduction_sha256": "143ec691f4621dc52ff7075c9ac637ee4360d62fb189ca32c2b48d1f4281c40e", "binary_sha256": "927f882137c2247ba61c9e210915be64038f9f35fa6ed0ec51d6a6936b6a59a1", "lean_revision": "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 60.778, "user_s": 66.656, "system_s": 4.524, "max_rss_kib": 7623080}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 67.577, "user_s": 68.371, "system_s": 10.43, "max_rss_kib": 7621484}
+{"mode": "compact", "threads": 2, "exit": 0, "wall_s": 73.399, "user_s": 69.915, "system_s": 14.637, "max_rss_kib": 7613628}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 67.39, "user_s": 72.01, "system_s": 6.731, "max_rss_kib": 7579724}
+{"mode": "blood", "threads": 2, "exit": 0, "wall_s": 59.264, "user_s": 65.218, "system_s": 4.381, "max_rss_kib": 7633176}
+{"mode": "audit", "threads": 2, "exit": 0, "wall_s": 1925.349, "user_s": 1818.023, "system_s": 49.066, "max_rss_kib": 15412468, "axioms": ["propext", "Classical.choice", "Quot.sound"], "profile": {"checks": 3096, "check_ns": 1504554792347, "delegated": 0, "compared": 9182, "declined": 0, "traps": 0, "mismatches": 0, "steps": 9965796879, "units": 12918, "code_words": 276127, "collections": 7310, "copied_words": 371254010, "heap_peak_words": 1048576, "host_ops": 18776289, "outrun": 0, "reused": 42903, "stale": 0}}

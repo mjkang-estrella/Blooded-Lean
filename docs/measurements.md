@@ -1,6 +1,6 @@
 # Kernel measurements
 
-Measurements on 2026-12-29 used Linux x86-64, AMD Ryzen AI Max+ 395,
+Measurements on 2026-12-29 and 30 used Linux x86-64, AMD Ryzen AI Max+ 395,
 Lean 4.33.1, Blood 0.0.26, and two Lean threads. The machine was shared
 with other work. Treat small differences as noise.
 
@@ -27,13 +27,76 @@ Leave the variable unset for timings. The added atomics affect the hot path.
 
 `BLOODED_DEBUG=1` prints the reason for each declined term.
 
-## Earlier versions
+## Official Lean, `1459aa2` and the abstract machine
 
-The sections on the A038098 prefix, scalar operations, recursive reductions, the
-compact cache and separate builds up to `d96c526` were measured with specialized
-paths for single operations, Nat.rec folds, weighted lists and packed digits.
-Commit `1459aa2` is the baseline for newer measurements. The abstract machine
-replaced all of these paths, so their counters no longer exist.
+[suite.py](../scripts/suite.py) checks many files with several builds next to each
+other. Each file runs with all builds in turn, and the order reverses with every
+repetition. Exit codes and messages must agree. CPU time depends less on other
+work on the machine than wall time does.
+
+```sh
+export LEAN_PATH="$LEAN_HOME/lib/lean:$IMPORTS" # of the proofs, prebuilt
+scripts/suite.py --variant official="$LEAN_HOME/bin/lean:original" \
+  --variant 1459aa2=.build/baseline-1459aa2:blood --variant new=.build/blooded-lean:blood \
+  --timeout 300 --jobs 4 --threads 2 proofs.txt > proofs.jsonl
+```
+
+`proofs.txt` lists one path per line. Build commit `1459aa2` in another checkout
+and copy its executable to `.build/baseline-1459aa2`.
+
+### Verified proofs
+
+[141 proofs](../benchmarks/results/2026-12-30-proofs.jsonl) of formal-conjectures
+statements were checked once with each build. These are all verified proofs at hand
+whose imports were built. All verdicts and messages agree. The new build is commit
+`ee58b9c`. The later commits `857dca9`, `a45290d` and `908b166` make rare terms faster.
+On 125 of these proofs each of them alters the number of processor instructions by less
+than 0.03% in total and by 0.5% at most.
+
+| | Official Lean | `1459aa2` | `ee58b9c` |
+| --- | ---: | ---: | ---: |
+| Finished in 300 s | 120 | 120 | 140 |
+| CPU time of the 120 proofs, s | 7,697 | 7,287 | 2,568 |
+| Wall time of the 120 proofs, s | 6,830 | 6,371 | 1,660 |
+| Largest peak RSS, GiB | 20.0 | 20.1 | 8.8 |
+
+Compared with official Lean, 50 of the 120 proofs need less than half of the CPU
+time and 29 save between 9% and 50%. The median speedup is 1.37, the largest
+21.6. The 20 proofs that only the new build finished took it 6 to 122 s. The last
+one takes about 290 s alone and ran out of time next to others. The machine declined
+515 terms of 717,476.
+
+Ten proofs of 8 to 47 s took 10 to 21% more CPU time than with official Lean.
+Counted again with `a45290d`, all of them need 3 to 17% fewer instructions, so this
+is noise from the shared machine.
+
+[Ten proofs](../benchmarks/results/2026-12-30-controls.jsonl) that computed little
+ran four times, one at a time. They took 185 s of CPU time with `857dca9`, 202 s with
+official Lean and 199 s with `1459aa2`. The speedup over official Lean lies between
+0.95 and 1.19. The proof at 0.95 needs 7% fewer instructions than with official
+Lean. Peak memory is the same within 1%.
+
+### Ordinary Mathlib files
+
+[55 files](../benchmarks/results/2026-12-30-mathlib.jsonl) of Mathlib and its tests
+were checked three times with each build. The table sums the medians.
+
+| | Official Lean | `1459aa2` | `857dca9`, original | `857dca9`, blood |
+| --- | ---: | ---: | ---: | ---: |
+| CPU time, s | 252.5 | 254.1 | 251.2 | 223.6 |
+| Wall time, s | 179.6 | 178.3 | 176.2 | 157.6 |
+| Time in `type_checker::check`, s | | 31.7 | 29.5 | 16.3 |
+
+All verdicts and messages agree. Three small files took 6 to 19% more CPU time than
+with official Lean, but this is noise as well: counted again with `908b166`,
+every file needs fewer instructions, 3 to 25% each and 14% in total.
+
+### What limits further gains
+
+Calls to `type_checker::check` take 22% of the CPU time of the new build on the 140
+proofs that it finished. Elaboration, imports and other work take the rest and do
+not get faster by a better kernel. In the proofs with the longest checks more than
+nine tenths of that time are already spent in Blood and in GMP.
 
 ## Complete A038098 H3 file
 
@@ -58,34 +121,64 @@ diagnostics go to stderr. To test a pinned build, pass `--binary PATH`.
 
 The separate `audit` pass enables shadow comparisons and appends
 `#print axioms OMA.solution` to a private copy. The runner requires the
-expected three axioms, successful scalar and list comparisons, no traps
-and no mismatches. Its time includes extra checks and profiling. Use the
-unmodified stock run for the independent verdict.
+expected three axioms, successful comparisons, no traps and no mismatches.
+Its time includes extra checks and profiling. Use the unmodified stock run
+for the independent verdict.
 
-### Full-file results at `1459aa2`
+[All runs](../benchmarks/results/2026-12-30-a038098.jsonl) exited successfully.
+Three builds of the abstract machine, `ee58b9c`, `857dca9` and `a45290d`, ran in
+alternating order of the modes. The table shows medians and ranges for them and
+single runs for the others. An
+[earlier series](../benchmarks/results/2026-12-29-a038098-full.json) took 1,612 s
+with official Lean and 1,494 s with `1459aa2`.
 
-[All five runs](../benchmarks/results/2026-12-29-a038098-full.json) exited
-successfully. The shadow pass compared 38,915,535 scalar operations and
-12,800 evaluations of four compiled list programs. It reported zero
-mismatches and zero traps. The final theorem depended on `propext`,
-`Classical.choice` and `Quot.sound`. There were 77,349,818 scalar fallbacks
-and 35,167 declined folds, with no completed Blood folds. Counts describe
-the shadow pass, which follows Lean's reduction path.
+| Build | Runs | Wall time, s | CPU time, s | Peak RSS, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Official Lean | 1 | 1,688 | 1,660 | 14.0 |
+| `1459aa2`, blood | 1 | 1,440 | 1,438 | 12.3 |
+| Abstract machine, blood | 10 | 65 (56 to 99) | 74 (67 to 110) | 7.3 |
+| Abstract machine, compact cache | 9 | 65 (58 to 133) | 77 (68 to 143) | 7.3 |
 
-| Mode | Elapsed | Peak RSS (GiB) |
-| --- | ---: | ---: |
-| Official Lean | 26 min 51.7 s | 14.19 |
-| Same build, original reductions | 26 min 25.8 s | 12.51 |
-| Blood, standard cache | 24 min 54.0 s | 10.15 |
-| Blood, compact cache | 18 min 26.8 s | 9.40 |
+Audits of `857dca9` and `a45290d` compared 9,182 results each without a mismatch, trap
+or decline, and found the three expected axioms. The compact cache no longer saves
+memory here, because Lean's own reduction, which filled the caches, has little left
+to do.
 
-The official invocation used GNU time. The three timed modes of the same
-build started together. The audit ran alongside them and the official run
-overlapped their start. The machine was shared and some memory was swapped
-out. Each mode ran once. These results establish successful execution on
-this input. Resource contention, sharing of mapped pages and run order
-limit the timing and memory conclusions. For a fresh sequential comparison
-use the command above.
+## Compare separate builds
+
+Save the unmodified build at revision `1459aa2` as `.build/baseline-1459aa2`.
+Use [compare.py](../scripts/compare.py) for comparisons between two binaries in
+`blood` mode. Both use the same file, imports, thread count and cache policy.
+It clears inherited `BLOODED_*` options, checks the file and executable digests
+before and after the run, warms both binaries, then reverses their order for
+each pair. The two binary paths must stay fixed until the run finishes.
+Linux `wait4` supplies CPU time and peak RSS with no polling. As with
+`benchmark.py`, use only trusted inputs that should pass.
+
+```sh
+scripts/compare.py benchmarks/Packed.lean --pairs 6 --threads 2
+scripts/compare.py benchmarks/Packed.lean --candidate .build/blooded-lean --trace-overhead --pairs 4
+```
+
+The second command uses a single executable with and without `BLOODED_TRACE`.
+The `outer_find` and `core_find` sections measure the two normalization
+cache lookups, including the compact table if enabled. `power` measures
+Nat exponentiation after normalizing both operands.
+
+Before optimizing these shifts, [four pairs](../benchmarks/results/2026-12-29-packed-trace.jsonl)
+on two cores showed median wall times of 0.633 s without tracing and 0.857 s
+with tracing. One traced run recorded 323,766 core and 79,442 outer lookups
+and 7,001 large shifts with 82,147,984 bytes of results. Timers themselves
+affect these short sections. Use them for finding work to eliminate, and keep
+them disabled when reporting speedups.
+
+## Earlier versions
+
+The sections on the A038098 prefix, scalar operations, recursive reductions, the
+compact cache and separate builds up to `d96c526` were measured with specialized
+paths for single operations, Nat.rec folds, weighted lists and packed digits.
+Commit `1459aa2` is the baseline for newer measurements. The abstract machine
+replaced all of these paths, so their counters no longer exist.
 
 ## A038098 proof prefix
 
@@ -228,31 +321,3 @@ host competed for resources. Compare modes within this experiment only.
 The small prefix timing difference needs more runs on an idle host.
 Compact caching remains opt-in because other proofs may repeatedly need
 evicted results.
-
-## Compare separate builds
-
-Save the unmodified build at revision `1459aa2` as `.build/baseline-1459aa2`.
-Use [compare.py](../scripts/compare.py) for comparisons between two binaries in
-`blood` mode. Both use the same file, imports, thread count and cache policy.
-It clears inherited `BLOODED_*` options, checks the file and executable digests
-before and after the run, warms both binaries, then reverses their order for
-each pair. The two binary paths must stay fixed until the run finishes.
-Linux `wait4` supplies CPU time and peak RSS with no polling. As with
-`benchmark.py`, use only trusted inputs that should pass.
-
-```sh
-scripts/compare.py benchmarks/Packed.lean --pairs 6 --threads 2
-scripts/compare.py benchmarks/Packed.lean --candidate .build/blooded-lean --trace-overhead --pairs 4
-```
-
-The second command uses a single executable with and without `BLOODED_TRACE`.
-The `outer_find` and `core_find` sections measure the two normalization
-cache lookups, including the compact table if enabled. `power` measures
-Nat exponentiation after normalizing both operands.
-
-Before optimizing these shifts, [four pairs](../benchmarks/results/2026-12-29-packed-trace.jsonl)
-on two cores showed median wall times of 0.633 s without tracing and 0.857 s
-with tracing. One traced run recorded 323,766 core and 79,442 outer lookups
-and 7,001 large shifts with 82,147,984 bytes of results. Timers themselves
-affect these short sections. Use them for finding work to eliminate, and keep
-them disabled when reporting speedups.
