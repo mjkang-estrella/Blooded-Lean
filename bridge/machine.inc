@@ -303,6 +303,8 @@ struct Machine {
     long cast_credit = first_cast_credit; // steps that runs may spend mostly on comparisons
     size_t trial_cost = 0;           // heartbeats of a successful trial
     Word work = 0;                   // steps charged for translation
+    static constexpr unsigned long first_leisure = 1000000;
+    unsigned long leisure = first_leisure; // nodes to translate in terms before the limits get low
     Word aside = 0;                  // part of st[6] for translation, collections and GMP
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
 
@@ -448,6 +450,7 @@ struct Machine {
         st[4] = 1;
         std::fill(regs.begin(), regs.end(), 1);
         kept = trial_cost = 0;
+        leisure = first_leisure;
         credit = first_credit; cast_credit = first_cast_credit;
         work = aside = since = lost = 0;
         return true;
@@ -574,14 +577,20 @@ struct Machine {
         --budget;
         switch (e.kind()) {
         case expr_kind::Const: {
-            if (recursion) return true;
             name const & n = const_name(e);
+            if (auto const & info = fact(n).info; !casts && info && info->is_definition()) {
+                auto const & hints = info->get_hints();
+                if (hints.is_abbrev() || (hints.is_regular() && hints.get_height() <= Constant_::low)) {
+                    check_system("blooded: compile", true);
+                    bool found = constant(n).casts_inside; // changes `casts`
+                    casts = found;
+                }
+            } else if (!casts && info && info->is_recursor()) casts = info->to_recursor_val().is_k();
+            if (recursion) return true;
             if (n.is_string() && n.get_string() == "brecOn") return false;
             auto const & info = fact(n).info;
             // Casts are resolved where their types are known.
-            if (!info || !info->is_recursor()) return true;
-            casts = true;
-            return info->to_recursor_val().is_k();
+            return !info || !info->is_recursor() || info->to_recursor_val().is_k();
         }
         case expr_kind::App: return small(app_fn(e), budget, recursion) && small(app_arg(e), budget, recursion);
         case expr_kind::Lambda: return small(binding_body(e), budget, recursion);
@@ -682,7 +691,8 @@ struct Machine {
                     unsigned budget = abbreviation ? 300 : 40;
                     casts = false;
                     c.inlined = small(c.value, budget, abbreviation);
-                    c.casts = casts || std::count(c.use.begin(), c.use.end(), Constant_::Type);
+                    c.casts_inside = casts;
+                    c.casts = casts && std::count(c.use.begin(), c.use.end(), Constant_::Type);
                 }
             } else if (info->is_constructor()) {
                 constructor_val v = info->to_constructor_val();
@@ -1122,7 +1132,12 @@ struct Machine {
         size_t before = code.size();
         for (int attempt = 0; attempt < 2; ++attempt) {
             Compiler c(*this);
-            struct Charge { Word & work; Compiler & c; ~Charge() { work += steps_per_node * c.spent; } } charge{work, c};
+            struct Charge { Machine & m; Compiler & c; bool term; ~Charge() {
+                m.work += steps_per_node * c.spent;
+                if (term) m.leisure -= std::min(m.leisure, c.spent);
+            } } charge{*this, c, origin[g] == Term};
+            // Lean unrolls loops into thousands of terms that contain each other.
+            if (charge.term && !leisure) { c.hurried = true; c.inlines = 100; }
             if (attempt) { c.inlines = c.copies = 0; c.fuel = 400000; }
             finished.clear();
             parts.clear();

@@ -46,18 +46,18 @@ static std::vector<Val> fixed_arguments(Recursor const & r, std::vector<Val> con
 // all. A long chain of such terms is only followed for a while and not again,
 // because the code for each of them would start over with the next one.
 Compiler::Head Compiler::look(Block & b, Val const & v, std::vector<Val> & args) {
-    if (v.bind >= 0 || v.env >= 0 || conversion) return expose(b, v, args, Mode::Peek);
-    if (!inside) patience = spent + 1000;
-    if (spent > patience || m.tedious.count(v.e)) return {Kind::Case, v};
+    if (!is_closed(v) || conversion) return expose(b, v, args, Mode::Peek);
+    if (!inside) patience = spent + (hurried ? 200 : 1000);
+    if (spent > patience || (inside && m.tedious.count(v.e))) return {Kind::Case, v};
     unsigned long before = spent;
     flet<unsigned> deeper(inside, inside + 1);
     Head h = expose(b, v, args, Mode::Peek);
-    if (h.kind == Kind::Ctor || h.kind == Kind::Prim) for (Val & a : args) a = ground(a, false);
-    else if (h.kind != Kind::Literal && spent > before + 200) m.tedious.insert(v.e);
+    if (h.kind != Kind::Ctor && h.kind != Kind::Prim && h.kind != Kind::Literal && spent > before + 200) m.tedious.insert(v.e);
     return h;
 }
 
 Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed) {
+    unsigned projections = 0; // of closed terms
     while (true) {
         spend();
         if (closed && !*closed && args.empty() && v.bind < 0 && v.env < 0 &&
@@ -144,24 +144,26 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
                 continue;
             }
             std::vector<Val> inner;
-            Head h = look(b, Val(args[args.size() - 1 - r.major]), inner);
+            Val const major = args[args.size() - 1 - r.major];
+            Head h = look(b, major, inner);
+            auto part = [&](Val const & v) { return is_closed(major) && !conversion ? ground(v, false) : v; };
             int rule = -1;
             std::vector<Val> fields;
             if (h.kind == Kind::Ctor && !r.nat && inner.size() == h.info->arity) {
                 if (h.info->induct != info.induct) throw Unsupported();
                 rule = h.info->index;
-                for (unsigned i = h.info->params; i < h.info->arity; ++i) fields.push_back(inner[inner.size() - 1 - i]);
+                for (unsigned i = h.info->params; i < h.info->arity; ++i) fields.push_back(part(inner[inner.size() - 1 - i]));
             } else if (r.nat && h.kind == Kind::Literal && is_nat_lit(h.val.e)) {
                 nat const & n = lit_value(h.val.e).get_nat();
                 rule = n.is_zero() ? 0 : 1;
                 if (rule) fields.push_back({-1, mk_lit(lean::literal(n - nat(1))), -1});
             } else if (r.nat && h.kind == Kind::Prim && h.info->op == Succ) {
                 rule = 1;
-                fields.push_back(inner[0]);
+                fields.push_back(part(inner[0]));
             } else if (r.nat && h.kind == Kind::Prim && h.info->op == Add && inner[0].bind < 0 &&
                        is_nat_lit(inner[0].e) && lit_value(inner[0].e).get_nat() == nat(1)) {
                 rule = 1;
-                fields.push_back(inner[1]);
+                fields.push_back(part(inner[1]));
             }
             if (rule < 0 || static_cast<size_t>(rule) >= r.rules.size() || r.rules[rule].fields != fields.size() ||
                 uses_recursion(r, fixed.data() + r.params + r.motives) || !inlines) return {Kind::Case, v, &info};
@@ -175,10 +177,14 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             if (!to_proj_idx(proj_idx(e), index)) throw Unsupported();
             v = {-1, e, v.env, v.depth};
             std::vector<Val> inner;
-            Head h = look(b, sub(proj_expr(e)), inner);
+            Val const whole = sub(proj_expr(e));
+            if (is_closed(whole) && !conversion && ++projections > (hurried ? 4 : 20))
+                return {Kind::Proj, {-1, update_proj(e, whole.e), -1, v.depth}, nullptr, true};
+            Head h = look(b, whole, inner);
             if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
                 if (h.info->induct != proj_sname(e)) throw Unsupported();
                 v = inner[inner.size() - 1 - h.info->params - index];
+                if (is_closed(whole) && !conversion) v = ground(v, false);
                 continue;
             }
             return {Kind::Proj, v};
@@ -337,6 +343,11 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         return tail(b, arg(3), rest);
     }
     case Kind::Proj: {
+        if (h.stopped) {
+            Operand f{Operand::Const, false, global_word(m.global(h.val.e))};
+            if (args.empty()) return ret(f);
+            return call(f, nullptr);
+        }
         unsigned index;
         if (!to_proj_idx(proj_idx(h.val.e), index)) throw Unsupported();
         Val whole = closure(proj_expr(h.val.e), h.val.env);

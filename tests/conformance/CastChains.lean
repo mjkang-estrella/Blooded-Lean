@@ -35,7 +35,7 @@ run_cmd do
 
 def last {α β : Type} (h : α = β) (x : α) : β := match h with | rfl => x
 run_cmd
-  for j in [0:41] do
+  for j in [0:81] do
     let next := mkIdent (if j == 0 then `last else .mkSimple s!"cast{j - 1}")
     Elab.Command.elabCommand (← `(def $(mkIdent (.mkSimple s!"cast{j}")) {α β : Type} (h : α = β) (x : α) : β :=
       match h with | rfl => $next rfl x))
@@ -43,5 +43,5 @@ run_cmd
 def slow : Nat → Nat → Nat
   | 0, a => a
   | n + 1, a => slow n ((a * 31 + n) % 1000003)
-example : Nat.beq (cast40 (rfl : Nat = Nat) (slow 2000 1)) (slow 2000 1) = true := by decide +kernel
-example : Nat.beq (cast40 (rfl : Nat = Nat) (slow 2000 2)) 0 = false := by decide +kernel
+example : Nat.beq (cast80 (rfl : Nat = Nat) (slow 2000 1)) (slow 2000 1) = true := by decide +kernel
+example : Nat.beq (cast80 (rfl : Nat = Nat) (slow 2000 2)) 0 = false := by decide +kernel

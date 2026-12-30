@@ -36,11 +36,15 @@ subterm at a time.
 - Beta, let, projection and matches on known constructors disappear during
   translation. Small definitions are inlined. A long chain, where each definition
   calls the next one, would appear again in the code of every entry, so a definition
-  inside too many others becomes a call. If a match or projection reduces a closed
-  term, its components become closed terms too, which are evaluated once for all
-  users. Lean produces long chains of such terms when it unrolls a loop itself. The
-  translation of one term follows them only for a while. A local function with several uses is
-  expanded up to 64 times per unit and becomes a closure after that.
+  inside too many others becomes a call. Definitions that cast between types they
+  take as arguments are always inlined, because a call would lose these types.
+- If a match or projection reduces a closed term, its components become closed
+  terms too, which are evaluated once for all users. Lean produces long chains of
+  such terms when it unrolls a loop itself. The translation of one term follows
+  them only for a while, and for a shorter time once a type checker has translated
+  many terms.
+- A local function with several uses is expanded up to 64 times per unit and
+  becomes a closure after that.
 - A recursor becomes a local recursive function over its major premise.
   Lambdas shared by all step functions become extra parameters. A fold with an
   accumulator is a loop without closures.

@@ -21,7 +21,27 @@ def both (n : Nat) : Nat × Nat :=
 def swap (n : Nat) : Nat × Nat :=
   (List.range n).foldl (fun (a, b) i => let c := a + b * i; let d := c % 1000; (b, d + a / 7)) (1, 2)
 
+-- A component that never changes, a step with nested conditions, and a function as state.
+def constant (n : Nat) : Nat × Nat := (List.range n).foldl (fun s i => (s.1, (s.2 * s.1 + i) % 1009)) (4, 1)
+def nested (n : Nat) : Nat × Nat := (List.range n).foldl (fun s i =>
+  (if (if (if s.2 < i then s.2 else s.1) < i then s.2 else 2) < s.2 / 2 then i else s.1, s.1)) (3, 3)
+def memory (n : Nat) : Nat × Nat :=
+  let s := (List.range n).foldl (fun (s : (Nat → Nat) × Nat) i =>
+    (fun j => if j = i % 5 then s.2 + 1 else s.1 j, (s.1 (i % 3) + s.2) % 101)) (fun _ => 1, 5)
+  (s.1 3, s.2)
+
+/-- A loop in a pair, behind a bound that takes many steps to reduce. The machine must see
+the loop and not build all pairs. -/
+def twice (x : Nat) : Nat := (x, x).1
+def far (x : Nat) : Nat := twice (twice (twice (twice (twice (twice (twice (twice x)))))))
+def loop (n : Nat) : (Nat → Nat) × PUnit.{1} :=
+  Nat.rec (fun a => a, ⟨⟩) (fun n r => (fun a => r.1 ((a * 3 + n) % 1009), ⟨⟩)) n
+
 example : flag 801 = (799, true) := by kernel_rfl
 example : count 800 = (798, 799) := by kernel_rfl
 example : both 800 = (1, 0) := by kernel_rfl
 example : swap 500 = (976, 904) := by kernel_rfl
+example : constant 800 = (4, 820) := by kernel_rfl
+example : nested 300 = (3, 3) := by kernel_rfl
+example : memory 300 = (87, 13) := by kernel_rfl
+example : (loop (far (far (far (far 100000))))).1 1 = 1004 := by decide +kernel
