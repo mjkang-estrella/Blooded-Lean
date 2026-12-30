@@ -34,7 +34,7 @@ refused = {"InvalidRefusedPower"}
 # Programs that translate little, because their declarations share almost everything.
 shared = {"Tables"}
 # Counters with a limit, for programs where a poor translation repeats code or work.
-limits = {"Chains": ("steps", 300_000_000), "LetChains": ("steps", 5_000_000)}
+limits = {"Chains": ("steps", 300_000_000), "LetChains": ("steps", 5_000_000), "SharedOperands": ("host_ops", 500)}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):

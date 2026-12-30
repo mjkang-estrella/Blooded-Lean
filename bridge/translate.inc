@@ -542,8 +542,8 @@ void Compiler::hoist(Block & b, Val const & v, unsigned depth) {
     if (v.bind >= 0) {
         Binding x = bindings[v.bind];
         if (!x.delayed || x.owner != &b || has_operand(b, v.bind)) return;
-        if (x.data) hoist(b, x.value, depth + 1);
-        else if (!x.once) fetch(b, v.bind);
+        if (x.data || x.once) hoist(b, x.value, depth + 1);
+        else fetch(b, v.bind);
         return;
     }
     if (depth > 2) return;
