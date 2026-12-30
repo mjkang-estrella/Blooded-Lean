@@ -30,7 +30,10 @@ constant. The points that need care are listed here.
   and lets Lean confirm the equations of `Nat.add`, `Nat.sub` and `Nat.mod` that
   it applies to variables. It does so again for every type checker, because the
   same definition can mean something else in another environment. A primitive
-  operation must have no universe parameters, as in Lean's kernel.
+  operation must have no universe parameters, as in Lean's kernel. A string literal
+  declines unless `String` is an inductive type.
+- **Compiled code.** Lean's kernel runs compiled code for `Lean.reduceBool` and
+  `Lean.reduceNat`. The machine declines at these two names, whatever they stand for.
 - **Erasure.** Arguments whose type is a sort, a type former or a proposition
   are replaced by a word that declines when evaluated. Proofs never decide a
   result. Terms that differ only in erased types can share one object, so
@@ -52,7 +55,11 @@ constant. The points that need care are listed here.
   reports such cases. So far they come only from tests written for this purpose.
 - **Let variables.** A free variable is replaced by its value only if the local
   context has one. The values are kept by name for as long as the type checker
-  state lives, which never uses a name twice.
+  state lives, which never uses a name twice. Lean computes a primitive operation by
+  its name only in terms without free variables and otherwise unfolds its definition,
+  while the machine computes it in both cases. The results differ only in an
+  environment without the standard library that defines, say, `Nat.mul` as something
+  else. Lean accepts the machine's result there too once the variables are replaced.
 - **Projected loops.** A loop computes a single component of a pair only if the
   motive is that pair type at every index.
 - **Unequal results.** Two different literals or constructors are never
@@ -74,8 +81,8 @@ constant. The points that need care are listed here.
   marked for atomic reference counts.
 - **Unmapped files.** Objects of an imported file have no reference count, and
   Lean unmaps the file on request of the program that imported it. The build
-  redirects that function. It first destroys all idle machines. While another
-  thread uses a machine with code from earlier checkers, the file stays mapped.
+  redirects that function. It destroys all idle machines, and the last thread that
+  still destroys or uses a machine with code from earlier checkers unmaps the file.
 
 The machine can succeed on a term where official Lean runs out of heartbeats,
 memory or stack, and heartbeats are counted differently. Such a proof still

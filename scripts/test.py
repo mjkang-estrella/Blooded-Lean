@@ -23,7 +23,8 @@ partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
                    "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
                    "InvalidKnownShape", "CastCost", "InvalidCastScope",
-                   "InvalidResidueLimits", "SharedAdd", "InvalidRefusedPower"}
+                   "InvalidResidueLimits", "SharedAdd", "InvalidRefusedPower", "ForeignString",
+                   "NativeNames"}
 # Programs that the kernel's own reduction finishes sooner.
 outrun = {"Trial"}
 # Programs with different constants of the same name, see Machine::retire.

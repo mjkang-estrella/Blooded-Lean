@@ -67,6 +67,8 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::MData: continue;
         case expr_kind::Lit:
             if (!is_string_lit(e)) return {Kind::Literal, {-1, e, -1}};
+            // Without the prelude the name can stand for something else.
+            if (auto const & string = m.fact(name("String")).info; !string || !string->is_inductive()) throw Unsupported();
             v = {-1, string_lit_to_constructor(e), -1};
             continue;
         case expr_kind::Sort: case expr_kind::Pi: return {Kind::Junk, v};

@@ -71,8 +71,10 @@ of the constants that its translation looked at, and a checker uses the unit onl
 after it found the same objects in its own environment. A single difference
 discards the machine. Terms from a single check are dropped after it, because they
 can be large and rarely appear again. Small terms and closed parts that no run
-needed yet stay until their total size reaches a limit. Lean checks declarations on many short-lived
-threads, so idle machines are shared by all threads.
+needed yet stay until their total size reaches a limit. The same holds for the
+constants of the current file, whose proofs can be much larger than their code. Lean
+checks declarations on many short-lived threads, so idle machines are shared by all
+threads.
 
 ## Evaluation
 
@@ -105,9 +107,9 @@ arguments such as the tail of a list. Where it pays, a second hash describes
 their structure up to a small depth and finds equal ones that were built again. A
 finished call is also recorded in the more evaluated form that its arguments
 have by then, and a lookup first replaces suspended arguments whose values the
-table knows. A hit always requires equal function and arguments. Call sites that
-rarely hit pause, cheap calls are not recorded, and entries without hits are
-dropped first when memory grows.
+table knows. This search visits at most 16 objects. A hit always requires equal
+function and arguments. Call sites that rarely hit pause, cheap calls are not
+recorded, and entries without hits are dropped first when memory grows.
 
 ## Terms outside of the machine
 

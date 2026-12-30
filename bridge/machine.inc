@@ -161,13 +161,14 @@ constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduct
 constexpr size_t max_products = 1 << 21; // words of recent results
 // Limits for translations that are kept for the next checker.
 constexpr size_t max_code = 1 << 20, max_globals = 1 << 15, max_sites = 3000;
-constexpr size_t small_term = 64, max_waiting = 1 << 18; // nodes
+constexpr size_t small_term = 64, max_waiting = 1 << 18, max_constants = 1 << 20; // nodes
 constexpr size_t max_terms = 1 << 20; // to keep for terms with let variables
 // Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
 // far, in seconds of processor time, which makes 4% together.
 constexpr double first_trial = 0.1, last_trial = 80, trial_share = 0.02;
 constexpr double heartbeats_per_second = 2.4e6; // of Lean's reduction
 constexpr Word steps_per_node = 128;     // of translation, by time
+constexpr Word search_time = 256;        // of an object that a lookup visits, see `advance`
 
 // Lean only exports a function that adds one heartbeat. A scope_heartbeat saves
 // the counter and sets a new value, which stays if the scope never ends.
@@ -256,7 +257,8 @@ struct Machine {
     size_t recording = 0, recordings = 0;
     std::vector<object_ref> fresh;   // objects kept since the last checker
     std::vector<unsigned> closed;    // globals of terms since the last checker
-    size_t waiting = 0;              // size of the terms that are kept, see weigh
+    std::vector<expr> values;        // of constants since the last checker, and their types
+    size_t waiting = 0, constants = 0; // size of the terms and constants that are kept, see weigh
     std::vector<std::pair<expr, Word>> literals;
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
@@ -310,14 +312,15 @@ struct Machine {
         return true;
     }
     // The number of nodes of e, or of its distinct ones if `seen` is given, plus
-    // the size of literals. Stops beyond the limit.
+    // the size of literals. Stops beyond the limit. Objects of imported files and
+    // others without a reference count do not depend on the machine.
     static size_t weigh(expr const & e, size_t limit, std::unordered_set<lean_object *> * seen) {
         std::vector<expr const *> todo{&e};
         size_t n = 0;
         while (!todo.empty() && n <= limit) {
             expr const & t = *todo.back();
             todo.pop_back();
-            if (seen && !seen->insert(t.raw()).second) continue;
+            if (seen && (lean_is_persistent(t.raw()) || !seen->insert(t.raw()).second)) continue;
             ++n;
             auto visit = [&](std::initializer_list<expr const *> parts) { todo.insert(todo.end(), parts); };
             switch (t.kind()) {
@@ -340,6 +343,8 @@ struct Machine {
     // a limit.
     bool release_terms() {
         std::unordered_set<lean_object *> seen;
+        for (expr const & e : values) if ((constants += weigh(e, max_constants, &seen)) > max_constants) return false;
+        values.clear();
         for (unsigned g : closed) {
             size_t size;
             if (units[g].kind == Pending) size = weigh(sources[g], max_waiting, &seen);
@@ -427,7 +432,11 @@ struct Machine {
         if (it == facts.end()) {
             it = facts.emplace(n, Fact{n, env->find(n), checker}).first;
             fresh.push_back(n);
-            if (it->second.info) fresh.push_back(*it->second.info);
+            if (auto const & info = it->second.info) {
+                fresh.push_back(*info);
+                values.push_back(info->get_type());
+                if (info->has_value(true)) values.push_back(info->get_value(true));
+            }
         } else confirm(it->second);
         Fact & f = it->second;
         if (record && f.noted != recording) { record->push_back(&f); f.noted = recording; }
@@ -570,7 +579,9 @@ struct Machine {
         std::unique_ptr<Constant_> about(new Constant_());
         Constant_ & c = *about;
         auto const & info = f.info;
-        if (info && !info->is_unsafe()) {
+        // Lean runs compiled code for these two, even if they are definitions.
+        bool native = n == name{"Lean", "reduceBool"} || n == name{"Lean", "reduceNat"};
+        if (info && !info->is_unsafe() && !native) {
             c.universes = length(info->get_lparams());
             c.op = c.universes ? None : nat_op(n);
             c.use = irrelevant(info->get_type());
@@ -647,6 +658,7 @@ struct Machine {
         known.push_back({ls, instantiate_lparams(c.value, c.lparams, ls)});
         fresh.push_back(ls);
         fresh.push_back(known.back().second);
+        values.push_back(known.back().second);
         return known.back().second;
     }
     unsigned global(name const & n) {
@@ -1217,6 +1229,8 @@ struct Machine {
             Word status = blooded_run(code.data(), code.size(), glob.data(), glob.size(), heap.data(), heap.size(),
                 stack.data(), stack.size(), regs.data(), regs.size(), st, state_words, memo.data(), memo.size(), wide(), arena.top, chunk);
             if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); return none_expr(); }
+            pass((st[27] >> 5) * search_time);
+            st[27] = 0;
             if (status == 0) { reason = "malformed code"; return none_expr(); }
             intact = true;
             if (status == 1) {
@@ -1442,17 +1456,19 @@ static void release(void * key) {
 }
 
 // The build links every use of lean_compacted_region_free to this function.
-extern "C" LEAN_EXPORT lean_object * __wrap_lean_compacted_region_free(lean_object * region, lean_object * world) {
+extern "C" LEAN_EXPORT lean_object * __wrap_lean_compacted_region_free(lean_object * region, lean_object *) {
     std::vector<Machine *> machines;
-    bool wait;
+    Borrowed all; // the machines that end here count as in use until then
     {
         std::lock_guard<std::mutex> guard(idle.lock);
         machines.swap(idle.machines);
-        wait = idle.borrowed > 0;
-        if (wait) { lean_mark_mt(region); idle.regions.push_back(region); }
+        all.on = true;
+        ++idle.borrowed;
+        lean_mark_mt(region);
+        idle.regions.push_back(region);
     }
     for (Machine * m : machines) delete m;
-    return wait ? lean_io_result_mk_ok(lean_box(0)) : __real_lean_compacted_region_free(region, world);
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 static bool is_atom(expr const & e) {

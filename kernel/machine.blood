@@ -73,6 +73,7 @@ namespace blooded
 // can change the hash, whether there are suspensions, the hash by address so
 // far, whether it includes objects, and the finished hashes by address and by
 // structure,
+// 27 objects visited by searches for recorded arguments << 5 | visits left to this one,
 // 28 and 29 start of the outermost comparison that evaluates its operands, or 0,
 // and its stack pointer,
 // 30 and 31 the last two objects that agreed.
@@ -94,6 +95,7 @@ priv const PAUSE: u64 = 8192
 priv const STATE: u64 = 32
 priv const SHAPE: u64 = 3
 priv const FIELDS: u64 = 64
+priv const SEARCH: u64 = 16 // objects that `advance` visits for one call, below 32
 priv const SAME_BUDGET: u64 = 4096
 priv const COST: u64 = 281474976710654
 priv const SCRATCH: u64 = 255
@@ -1353,16 +1355,18 @@ priv fn credit(mut memo: [u64], slot: u64, site: u64, counters: u64) {
 
 // Replace suspended calls by their values if these are recorded, from the
 // inside out. Two paths can build equal arguments from equal parts, of which
-// only one path has evaluated its own.
+// only one path has evaluated its own. Counts the visits in st[27], see `consult`.
 priv fn advance(code: [u64], glob: [u64], mut heap: [u64], big: [u64], mut memo: [u64], mut st: [u64], x: u64, depth: u64) -> bool {
     if (x & 7) != 0 || depth == 0 { return false }
     let p = x >> 3
     let k = heap[p] & 15
     let n = size_of(heap[p])
-    if (k != 2 && k != 5) || n > 16 { return false }
+    if (k != 2 && k != 5) || n > 16 || (st[27] & 31) == 0 { return false }
+    st[27] += 31
     let known = false
+    let next = below(n, depth)
     for i in 1..=n {
-        if advance(code, glob, mut heap, big, mut memo, mut st, settle(glob, heap, heap[p + i]), depth - 1) { known = true }
+        if advance(code, glob, mut heap, big, mut memo, mut st, settle(glob, heap, heap[p + i]), next) { known = true }
     }
     let site = (heap[p] >> 8) & 8191
     if k == 5 || site == 0 || !in_use(memo, site - 1) { return known }
@@ -1390,6 +1394,7 @@ priv fn consult(code: [u64], glob: [u64], mut heap: [u64], big: [u64], mut memo:
     let copies = st[22] != 0
     if slot == 0 && copies {
         let known = false
+        st[27] += SEARCH
         for i in 1..n { if advance(code, glob, mut heap, big, mut memo, mut st, settle(glob, heap, call[i]), SHAPE) { known = true } }
         if known {
             slot = recorded(code, glob, heap, big, mut memo, mut st, call, site)
@@ -1398,6 +1403,7 @@ priv fn consult(code: [u64], glob: [u64], mut heap: [u64], big: [u64], mut memo:
             open = st[21]
             copies = st[22] != 0
         }
+        st[27] -= st[27] & 31
     }
     if slot != 0 {
         credit(mut memo, slot, site, 0)
