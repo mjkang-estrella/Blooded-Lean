@@ -19,6 +19,9 @@ Leave the variable unset for timings. The added atomics affect the hot path.
   should always be zero.
 - `steps` counts instructions. `host_ops` counts operations on long numbers
   that leave the machine's main loop. `units` and `code_words` describe the translated code.
+- `outrun` counts runs that Lean's own reduction finished sooner. `reused` counts
+  units of code that another type checker had translated before, and `stale` counts
+  machines given up because a name now refers to something else.
 - `collections`, `copied_words` and `heap_peak_words` describe the heap. The peak
   is the largest heap of one type checker in 8-byte words.
 
