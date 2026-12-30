@@ -28,8 +28,9 @@ constant. The points that need care are listed here.
 - **Standard types.** Literals, `Nat.rec` and the primitive operations agree only
   for the usual `Nat` and `Bool`. The machine checks both declarations first,
   and lets Lean confirm the equations of `Nat.add`, `Nat.sub` and `Nat.mod` that
-  it applies to variables. A primitive operation must have no universe
-  parameters, as in Lean's kernel.
+  it applies to variables. It does so again for every type checker, because the
+  same definition can mean something else in another environment. A primitive
+  operation must have no universe parameters, as in Lean's kernel.
 - **Erasure.** Arguments whose type is a sort, a type former or a proposition
   are replaced by a word that declines when evaluated. Proofs never decide a
   result. Terms that differ only in erased types can share one object, so
@@ -68,8 +69,13 @@ constant. The points that need care are listed here.
   lookups go through one function that records them, and another checker uses the
   code only if each name still refers to the same object, or is still missing. The
   machine keeps these objects alive, so an address cannot refer to something new.
+  Values do not outlive the checker, not even those of closed parts of the code.
   A machine moves to another thread only after all Lean objects it holds were
   marked for atomic reference counts.
+- **Unmapped files.** Objects of an imported file have no reference count, and
+  Lean unmaps the file on request of the program that imported it. The build
+  redirects that function. It first destroys all idle machines. While another
+  thread uses a machine with code from earlier checkers, the file stays mapped.
 
 The machine can succeed on a term where official Lean runs out of heartbeats,
 memory or stack, and heartbeats are counted differently. Such a proof still

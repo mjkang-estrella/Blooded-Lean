@@ -1,0 +1,28 @@
+import Lean
+open Lean
+
+/-! The machine prepares itself at the depth and with the heartbeats that are left
+where Lean uses it first. If that exceeds a limit, the kernel goes on alone. -/
+
+def nat := mkConst ``Nat
+/-- `2 * 3 + 1 = 7` with a proof below `n` applications of `id`. -/
+def statement (n : Nat) : Declaration := Id.run do
+  let e := mkNatAdd (mkNatMul (mkNatLit 2) (mkNatLit 3)) (mkNatLit 1)
+  let type := mkApp3 (mkConst ``Eq [1]) nat e (mkNatLit 7)
+  let mut value := mkApp2 (mkConst ``Eq.refl [1]) nat (mkNatLit 7)
+  for _ in [0:n] do value := mkApp2 (mkConst ``id [0]) type value
+  .thmDecl { name := `t, levelParams := [], type, value }
+
+def attempt (env : Environment) (heartbeats depth n : Nat) : String :=
+  match env.addDeclCore heartbeats.toUSize depth.toUSize (statement n) none with
+  | .ok _ => "ok"
+  | .error .deterministicTimeout => "timeout"
+  | .error .deepRecursion => "deep"
+  | .error _ => "error"
+
+run_cmd do
+  let env ← getEnv
+  let run (h r n : Nat) : String := (Task.spawn (prio := .dedicated) fun _ => attempt env h r n).get
+  IO.println s!"heartbeats: {[10, 50, 5000].map fun h => run h 0 0}"
+  IO.println s!"depth 16: {(List.range 16).map fun n => run 0 1 n}"
+  IO.println s!"depth 32: {(List.range 32).map fun n => run 0 2 n}"

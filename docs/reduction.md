@@ -69,8 +69,10 @@ constants, but without values. Another environment can use the same name for
 something else, for instance `_example.match_1`. Every unit therefore keeps a list
 of the constants that its translation looked at, and a checker uses the unit only
 after it found the same objects in its own environment. A single difference
-discards the machine. Lean checks declarations on many short-lived threads, so idle
-machines are shared by all threads.
+discards the machine. Terms from a single check are dropped after it, because they
+can be large and rarely appear again. Small terms and closed parts that no run
+needed yet stay until their total size reaches a limit. Lean checks declarations on many short-lived
+threads, so idle machines are shared by all threads.
 
 ## Evaluation
 

@@ -23,11 +23,13 @@ partial = stuck | {"Constants", "Data", "Inductives", "Matching", "PartialOpaque
                    "Structures", "Stuck", "WellFounded", "InvalidCasts", "InvalidErased", "InvalidLimits",
                    "Declines", "DeepTerms", "Abandoned", "InvalidCastTerms", "InvalidCastLevels",
                    "InvalidKnownShape", "CastCost", "InvalidCastScope",
-                   "InvalidResidueLimits"}
+                   "InvalidResidueLimits", "SharedAdd", "InvalidRefusedPower"}
 # Programs that the kernel's own reduction finishes sooner.
 outrun = {"Trial"}
 # Programs with different constants of the same name, see Machine::retire.
 same_names = {"SameNames", "InvalidSameNames"}
+# Programs where every part of a term meets the same limit. The machine must stop early.
+refused = {"InvalidRefusedPower"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):
@@ -54,6 +56,7 @@ def check(source, cache="standard", renamed=False):
         if (stats["traps"] or stats["mismatches"] or idle
                 or bool(used) != (mode != "original" and source.stem not in stuck)
                 or (stats["declined"] and source.stem not in partial)
+                or (stats["declined"] > 8 and source.stem in refused)
                 or (mode != "original" and source.stem in outrun and not stats["outrun"])
                 or (mode != "original" and renamed and not (stats["stale"] and stats["reused"]))
                 or any(activity) != (cache == "compact" and mode != "blood")):

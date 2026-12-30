@@ -51,6 +51,6 @@ clang -c -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -DLEAN_USE_GMP -fPIC -nostd
     lean4/src/shell/lean.cpp lean4/src/util/shell.cpp patched/src/kernel/{type_checker,instantiate,abstract,replace_fn,expr_eq_fn}.cpp
 # The patched objects satisfy the symbols of these files before libleancpp.a.
 # Export the executable's symbols for Lean's interpreter.
-leanc -o blooded-lean.new lean.o shell.o type_checker.o instantiate.o abstract.o replace_fn.o expr_eq_fn.o libblooded.a -Wl,--export-dynamic
+leanc -o blooded-lean.new lean.o shell.o type_checker.o instantiate.o abstract.o replace_fn.o expr_eq_fn.o libblooded.a -Wl,--export-dynamic,--wrap=lean_compacted_region_free
 mv blooded-lean.new blooded-lean
 echo "Built $BUILD/blooded-lean"

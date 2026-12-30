@@ -126,9 +126,31 @@ struct Idle {
     std::mutex lock;
     std::vector<Machine *> machines; // see Machine::retire
     std::vector<std::unique_ptr<Buffers>> buffers; // of other machines
+    size_t borrowed = 0;             // machines of earlier checkers in use
+    std::vector<lean_object *> regions; // to free after them
 };
 static Idle & idle = *new Idle(); // threads may still run when the process ends
 constexpr size_t max_idle = 32;
+
+// Lean can unmap an imported file as soon as its user holds no reference to its
+// objects. Machines keep names, constants and terms of earlier environments, so
+// they go first. If some of them are in use, the last one frees the file. Until
+// then no machine becomes idle, so this does not take longer than the checkers
+// that run now.
+extern "C" lean_object * __real_lean_compacted_region_free(lean_object * region, lean_object * world);
+struct Borrowed {
+    bool on = false;
+    void leave(std::vector<lean_object *> & regions) { // under the lock
+        on = false;
+        if (--idle.borrowed == 0) regions.swap(idle.regions);
+    }
+    ~Borrowed() {
+        if (!on) return;
+        std::vector<lean_object *> regions;
+        { std::lock_guard<std::mutex> guard(idle.lock); leave(regions); }
+        for (lean_object * r : regions) lean_dec(__real_lean_compacted_region_free(r, lean_box(0)));
+    }
+};
 
 constexpr size_t first_heap = 1 << 17, max_heap = 1 << 26, first_stack = 1 << 13, max_stack = 1 << 24;
 constexpr size_t retained = 1 << 20, state_words = 32;
@@ -139,6 +161,7 @@ constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduct
 constexpr size_t max_products = 1 << 21; // words of recent results
 // Limits for translations that are kept for the next checker.
 constexpr size_t max_code = 1 << 20, max_globals = 1 << 15, max_sites = 3000;
+constexpr size_t small_term = 64, max_waiting = 1 << 18; // nodes
 constexpr size_t max_terms = 1 << 20; // to keep for terms with let variables
 // Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
 // far, in seconds of processor time, which makes 4% together.
@@ -174,14 +197,6 @@ struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
 // with numerals by the names of the operations, but variables follow the
 // definitions, and a file without the prelude could define them differently.
 static bool usual_arithmetic(environment const & env) {
-    struct Known { expr add, sub, mod; };
-    static thread_local Known * known = nullptr; // never freed, threads end without Lean's allocator
-    auto value = [&](expr const & f) {
-        auto info = env.find(const_name(f));
-        return info && info->is_definition() ? info->to_definition_val().get_value() : expr();
-    };
-    expr add = value(*g_nat_add), sub = value(*g_nat_sub), mod = value(*g_nat_mod);
-    if (known && is_eqp(add, known->add) && is_eqp(sub, known->sub) && is_eqp(mod, known->mod)) return true;
     Disable guard;
     scope_heartbeat scope(0);
     expr nat_type = mk_constant("Nat"), x = mk_bvar(nat(0)), y = mk_bvar(nat(1)), zero = mk_lit(literal(nat(0)));
@@ -189,15 +204,13 @@ static bool usual_arithmetic(environment const & env) {
     auto succ = [&](expr const & e) { return mk_app(*g_nat_succ, e); };
     auto same = [&](expr const & f, expr const & a, expr const & b) {
         if (!env.find(const_name(f))) return true;
-        try { return type_checker(env).is_def_eq(fun(fun(a)), fun(fun(b))); } catch (exception &) { return false; }
+        return type_checker(env).is_def_eq(fun(fun(a)), fun(fun(b)));
     };
-    bool ok = same(*g_nat_add, mk_app(*g_nat_add, y, succ(x)), succ(mk_app(*g_nat_add, y, x))) &&
-        same(*g_nat_add, mk_app(*g_nat_add, y, zero), y) && same(*g_nat_sub, mk_app(*g_nat_sub, y, zero), y) &&
-        same(*g_nat_mod, mk_app(*g_nat_mod, zero, x), zero);
-    if (!ok) return false;
-    if (!known) known = new Known();
-    *known = {add, sub, mod};
-    return true;
+    try {
+        return same(*g_nat_add, mk_app(*g_nat_add, y, succ(x)), succ(mk_app(*g_nat_add, y, x))) &&
+            same(*g_nat_add, mk_app(*g_nat_add, y, zero), y) && same(*g_nat_sub, mk_app(*g_nat_sub, y, zero), y) &&
+            same(*g_nat_mod, mk_app(*g_nat_mod, zero, x), zero);
+    } catch (throwable &) { return false; } // also at a limit
 }
 
 // What the environment says about a name, and what the translation made of it.
@@ -215,6 +228,7 @@ struct Fact {
 struct Stale {};
 
 struct Machine {
+    Borrowed borrowed;               // first, so it ends after everything else
     std::optional<environment> env;  // none between checkers
     bool quotients = false;          // initialized in env
     std::vector<Word> code, glob, regs;
@@ -241,6 +255,8 @@ struct Machine {
     std::vector<Fact *> * record = nullptr; // facts used by the current translation
     size_t recording = 0, recordings = 0;
     std::vector<object_ref> fresh;   // objects kept since the last checker
+    std::vector<unsigned> closed;    // globals of terms since the last checker
+    size_t waiting = 0;              // size of the terms that are kept, see weigh
     std::vector<std::pair<expr, Word>> literals;
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
@@ -281,12 +297,61 @@ struct Machine {
         forget();
         for (unsigned g : confirmed) std::fill_n(glob.data() + 4 * static_cast<size_t>(g), 4, 0);
         confirmed.clear();
+        // The remaining values belong to closed blocks. They depend on the
+        // environment as much as the globals that such a block refers to.
+        for (size_t g = 0; g < glob.size(); g += 4) if (glob[g] == Evaluated) { glob[g] = Constant; glob[g + 1] = glob[g + 3]; }
+        if (!release_terms()) return false;
         for (Space * p : {&heap, &spare, &stack, &memo}) if (p->size() > retained) p->release();
         if (heap.size() < first_heap) heap.resize(first_heap);
         if (stack.size() < first_stack) stack.resize(first_stack);
         memo.resize(0);
         for (object_ref const & o : fresh) lean_mark_mt(o.raw());
         fresh.clear();
+        return true;
+    }
+    // The number of nodes of e, or of its distinct ones if `seen` is given, plus
+    // the size of literals. Stops beyond the limit.
+    static size_t weigh(expr const & e, size_t limit, std::unordered_set<lean_object *> * seen) {
+        std::vector<expr const *> todo{&e};
+        size_t n = 0;
+        while (!todo.empty() && n <= limit) {
+            expr const & t = *todo.back();
+            todo.pop_back();
+            if (seen && !seen->insert(t.raw()).second) continue;
+            ++n;
+            auto visit = [&](std::initializer_list<expr const *> parts) { todo.insert(todo.end(), parts); };
+            switch (t.kind()) {
+            case expr_kind::App: visit({&app_fn(t), &app_arg(t)}); break;
+            case expr_kind::Lambda: case expr_kind::Pi: visit({&binding_domain(t), &binding_body(t)}); break;
+            case expr_kind::Let: visit({&let_type(t), &let_value(t), &let_body(t)}); break;
+            case expr_kind::MData: visit({&mdata_expr(t)}); break;
+            case expr_kind::Proj: visit({&proj_expr(t)}); break;
+            case expr_kind::Lit:
+                n += (lit_value(t).kind() == literal_kind::Nat ? lean_nat_size_in_bytes(lit_value(t).get_nat().raw())
+                    : lit_value(t).get_string().num_bytes()) / 64;
+                break;
+            default: break;
+            }
+        }
+        return n;
+    }
+    // Terms can be large, and usually only one checker meets them. Keep those
+    // that are part of the code but were not needed yet, and small ones, up to
+    // a limit.
+    bool release_terms() {
+        std::unordered_set<lean_object *> seen;
+        for (unsigned g : closed) {
+            size_t size;
+            if (units[g].kind == Pending) size = weigh(sources[g], max_waiting, &seen);
+            else if ((size = weigh(sources[g], small_term, nullptr)) > small_term || waiting > max_waiting / 2) {
+                terms.erase(sources[g]);
+                sources[g] = expr();
+                continue;
+            }
+            fresh.push_back(sources[g]);
+            if ((waiting += size) > max_waiting) return false;
+        }
+        closed.clear();
         return true;
     }
     // Start over with another environment.
@@ -326,8 +391,8 @@ struct Machine {
         if (g >= (1u << 26)) throw Unsupported();
         glob.insert(glob.end(), {kind, a, b, c});
         sources.push_back(source);
-        fresh.push_back(source);
         named.push_back(constant);
+        if (constant) fresh.push_back(source); else if (kind == Pending) closed.push_back(g);
         units.emplace_back();
         return g;
     }
@@ -560,7 +625,9 @@ struct Machine {
             lean::names const * rest = &v.get_cnstrs();
             for (auto const & c : ctors) {
                 if (is_nil(*rest) || head(*rest) != name(name(type), c.first)) return false;
-                expr const type = env.get(head(*rest)).get_type(), result = mk_constant(name(info->get_name()));
+                auto ctor = env.find(head(*rest)); // missing while the kernel checks the type itself
+                if (!ctor) return false;
+                expr const type = ctor->get_type(), result = mk_constant(name(info->get_name()));
                 if (type != (c.second ? mk_arrow(result, result) : result)) return false;
                 rest = &tail(*rest);
             }
@@ -837,13 +904,13 @@ struct Machine {
             case Div: case Mod: need = x.size + 1; break;
             case Mul: need = x.size + y.size; break;
             case Pow: case Gcd: {
+                if (op == Pow) { // the limits of Lean, before anything is copied
+                    Word k = y.size ? *y.data : 0;
+                    if (y.size > 1 || k > UINT_MAX) return false;
+                    if ((x.size > 1 || (x.size && *x.data > 1)) && k && x.size * sizeof(Word) > g_nat_max_size / k) return false;
+                }
                 nat a = number(operand(3)), b = number(operand(4));
-                if (op == Pow) {
-                    if (b > nat(UINT_MAX)) return false;
-                    size_t k = b.get_small_value();
-                    if (a > nat(1) && k && nat_size_in_bytes(a) > g_nat_max_size / k) return false;
-                    other = nat(nat_pow(a.raw(), b.raw()));
-                } else other = nat(nat_gcd(a.raw(), b.raw()));
+                other = nat(op == Pow ? nat_pow(a.raw(), b.raw()) : nat_gcd(a.raw(), b.raw()));
                 if (other.is_small()) {
                     Word small = other.get_small_value();
                     if (place) keep(*place, op, x, y, &small, small != 0);
@@ -857,7 +924,9 @@ struct Machine {
             }
         }
         if (need > max + 2) return false;
-        st[6] += known ? need / 4 : op == Mul || op == Div || op == Gcd || (op == Mod && mask < 0) ? need / 4 + std::min<size_t>(64, std::min(x.size, y.size)) * need / 16 : need / 4;
+        bool costly = !known && (op == Mul || op == Div || op == Gcd || op == Pow || (op == Mod && mask < 0));
+        st[6] += need / 4;
+        if (costly) st[6] += std::min<size_t>(64, op == Pow ? need : std::min(x.size, y.size)) * need / 16;
         size_t offset = Arena::none;
         Word shift = x.shift;
         if (!reserve(need >= Arena::wide ? Arena::wide + 1 : need + 2, need >= Arena::wide ? need : 0, intact)) return false;
@@ -1186,6 +1255,8 @@ struct Machine {
                 aside = earlier;
                 pass(cost);
                 if (!done) {
+                    // Lean will usually refuse it too, and ask about every part before.
+                    credit -= first_credit / 8;
                     reason = "large operation";
                     if (blood_last_trap_code()) { count(stats.traps); reason = blood_last_trap_msg(); }
                     return none_expr();
@@ -1346,20 +1417,42 @@ static std::unique_ptr<Machine> machine(environment const & env) {
     std::unique_ptr<Machine> m;
     {
         std::lock_guard<std::mutex> guard(idle.lock);
-        if (!idle.machines.empty()) { m.reset(idle.machines.back()); idle.machines.pop_back(); }
+        if (!idle.machines.empty()) {
+            m.reset(idle.machines.back());
+            idle.machines.pop_back();
+            m->borrowed.on = true;
+            ++idle.borrowed;
+        }
     }
     if (!m || !m->renew(env)) { m.reset(); m.reset(new Machine(env)); }
     return m;
 }
 static void release(void * key) {
+    std::vector<std::unique_ptr<Machine>> late; // to destroy without the lock
     for (size_t i = sessions.size(); i-- > 0;) {
         if (sessions[i].key != key) continue;
         std::unique_ptr<Machine> m = std::move(sessions[i].machine);
         sessions.erase(sessions.begin() + i);
         try { if (!m || !m->retire()) continue; } catch (std::bad_alloc &) { continue; }
         std::lock_guard<std::mutex> guard(idle.lock);
-        if (idle.machines.size() < max_idle) idle.machines.push_back(m.release());
+        if (idle.machines.size() >= max_idle || !idle.regions.empty()) { late.push_back(std::move(m)); continue; }
+        if (m->borrowed.on) { m->borrowed.on = false; --idle.borrowed; }
+        idle.machines.push_back(m.release());
     }
+}
+
+// The build links every use of lean_compacted_region_free to this function.
+extern "C" LEAN_EXPORT lean_object * __wrap_lean_compacted_region_free(lean_object * region, lean_object * world) {
+    std::vector<Machine *> machines;
+    bool wait;
+    {
+        std::lock_guard<std::mutex> guard(idle.lock);
+        machines.swap(idle.machines);
+        wait = idle.borrowed > 0;
+        if (wait) { lean_mark_mt(region); idle.regions.push_back(region); }
+    }
+    for (Machine * m : machines) delete m;
+    return wait ? lean_io_result_mk_ok(lean_box(0)) : __real_lean_compacted_region_free(region, world);
 }
 
 static bool is_atom(expr const & e) {
