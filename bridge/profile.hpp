@@ -1,5 +1,6 @@
 #pragma once
 #include "adapter.hpp"
+#include "runtime/alloc.h"
 
 namespace blooded {
 // Bill time to the innermost instrumented section. Flush at outermost exit,

@@ -33,7 +33,7 @@ struct Recursor {
     struct Rule { unsigned fields, recursive, minor; expr rhs; };
     std::vector<Rule> rules; // in constructor order, minor = step function index
 };
-// Facts about a constant, computed once per type checker.
+// Facts about a constant, kept with the machine, see Machine::constant.
 struct Constant_ {
     enum Kind { Definition, Ctor, Rec, Lift, Other } kind = Other;
     int op = None;
@@ -302,25 +302,17 @@ struct Compiler {
         if (v.bind >= 0 || v.env < 0 || !is_app(v.e) && !is_let(v.e) && !is_proj(v.e)) return v;
         unsigned budget = large ? 100 : 1000;
         if (mentions_open(v.e, 0, v.env, budget) || (!budget && !large)) return v;
-        if (budget) return {-1, replace(v.e, [&](expr const & t, unsigned offset) {
-            if (get_loose_bvar_range(t) <= offset) return some_expr(t);
+        bool open = false; // in the type of a variable, if there is budget left
+        expr r = replace(v.e, [&](expr const & t, unsigned offset) {
+            if (get_loose_bvar_range(t) <= offset || (open && !budget)) return some_expr(t);
             check_stack("blooded: compile"); // `replace` has no limit for the depth
             if (!is_bvar(t)) return none_expr();
             Val const & w = lookup(v.env, bvar_idx(t).get_small_value() - offset);
-            return some_expr(w.bind >= 0 || w.env >= 0 ? *unknown_type : w.e);
-        }), -1, v.depth};
-        std::vector<expr> values;
-        unsigned range = get_loose_bvar_range(v.e);
-        int env = v.env;
-        for (unsigned i = 0; i < range; ++i, env = envs[env].parent) {
-            if (env < 0) return v;
-            Val const & w = envs[env].value;
-            if (w.bind >= 0 || w.env >= 0 || is_junk(w)) {
-                if (has_loose_bvar(v.e, i)) return v;
-                values.push_back(*unknown_type);
-            } else values.push_back(w.e);
-        }
-        return {-1, instantiate(v.e, values.size(), values.data()), -1, v.depth};
+            if (is_closed(w) && !is_junk(w)) return some_expr(w.e);
+            open = true;
+            return some_expr(*unknown_type);
+        });
+        return open && !budget ? v : Val(-1, r, -1, v.depth);
     }
     // Quick answer for terms with a long environment. The types of variables
     // do not count, no value and no conversion test depends on them.
@@ -431,6 +423,7 @@ struct Compiler {
     // The head of the major premise of a match or projection.
     Head look(Block & b, Val const & v, std::vector<Val> & args);
     bool separate(expr const & whole, unsigned projections, bool applied, Mode mode);
+    bool short_function(Block & b, Val & v, std::vector<Val> & args);
     // Conversion, see convert.inc.
     Head view(Block & b, Val v, std::vector<Val> & args);
     Offset offset(Block & b, Val v);

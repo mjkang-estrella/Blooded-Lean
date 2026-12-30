@@ -184,6 +184,13 @@ static void charge(size_t n) {
     alignas(scope_heartbeat) char lasting[sizeof(scope_heartbeat)];
     new (lasting) scope_heartbeat(heartbeats() + n);
 }
+// The kernel counts steps, and the elaborator counts allocations on its thread.
+// Work in this scope counts for neither, because it depends on the time.
+struct Uncounted {
+    scope_heartbeat steps{0};
+    uint64_t allocations = get_num_heartbeats();
+    ~Uncounted() { set_heartbeats(allocations); }
+};
 
 static thread_local unsigned disabled = 0;
 static bool is_atom(expr const & e);
@@ -200,7 +207,7 @@ struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
 // definitions, and a file without the prelude could define them differently.
 static bool check_arithmetic(environment const & env) {
     Disable guard;
-    scope_heartbeat scope(0);
+    Uncounted scope;
     expr nat_type = mk_constant("Nat"), x = mk_bvar(nat(0)), y = mk_bvar(nat(1)), zero = mk_lit(literal(nat(0)));
     auto fun = [&](expr const & e) { return mk_lambda("n", nat_type, e); };
     auto succ = [&](expr const & e) { return mk_app(*g_nat_succ, e); };
@@ -248,8 +255,9 @@ struct Fact {
     unsigned settled = 0;            // last checker that found the same for all of them
     size_t noted = 0;                // last recording with this fact
 };
-// A name that stands for something else than it did for an earlier checker.
-struct Stale {};
+// Another machine has to run the term, because a name stands for something else
+// than it did for an earlier checker, or because the code lacks types for a cast.
+struct Restart { bool typed; };
 
 struct Machine {
     Borrowed borrowed;               // first, so it ends after everything else
@@ -261,7 +269,7 @@ struct Machine {
     unsigned sites = 0;              // calls that may use the memo table
     size_t kept = 0;                 // live words after the last collection
     bool full = false;               // the heap or the stack reached its limit
-    bool broken = false;             // not usable for another checker
+    bool broken;                     // not usable for another checker
     size_t room[3] = {max_code, max_globals, max_sites}; // see retire
     Word st[state_words];
     std::vector<expr> sources;       // expression behind a pending global
@@ -301,14 +309,17 @@ struct Machine {
     static constexpr long first_credit = 1L << 26, first_cast_credit = 1L << 29;
     long credit = first_credit;      // steps that declined runs may still waste
     long cast_credit = first_cast_credit; // steps that runs may spend mostly on comparisons
+    bool typed = false;              // expand more definitions, where the types for casts are known
     size_t trial_cost = 0;           // heartbeats of a successful trial
+    uint64_t trial_allocations = 0;
     Word work = 0;                   // steps charged for translation
     static constexpr unsigned long first_leisure = 1000000;
     unsigned long leisure = first_leisure; // nodes to translate in terms before the limits get low
     Word aside = 0;                  // part of st[6] for translation, collections and GMP
     Word since = 0, lost = 0;        // time of the last loss of values, steps to repeat after it
 
-    explicit Machine(environment const & e): env(e), quotients(e.is_quot_initialized()), regs(512, 1) {
+    explicit Machine(environment const & e, bool typed = false):
+        env(e), quotients(e.is_quot_initialized()), broken(typed), regs(512, 1), typed(typed) {
         {
             std::lock_guard<std::mutex> guard(idle.lock);
             if (!idle.buffers.empty()) { exchange(*idle.buffers.back()); idle.buffers.pop_back(); }
@@ -505,7 +516,7 @@ struct Machine {
     void confirm(Fact & f) {
         if (f.seen == checker) return;
         auto info = env->find(f.id);
-        if (bool(info) != bool(f.info) || (info && info->raw() != f.info->raw())) throw Stale();
+        if (bool(info) != bool(f.info) || (info && info->raw() != f.info->raw())) throw Restart{false};
         f.seen = checker;
     }
     void settle(Fact & f) {
@@ -690,7 +701,7 @@ struct Machine {
                     c.height = info->get_hints().is_regular() ? info->get_hints().get_height() : ~0u;
                     c.arity = lambdas(c.value);
                     bool abbreviation = info->get_hints().is_abbrev();
-                    unsigned budget = abbreviation ? 300 : 40;
+                    unsigned budget = typed ? 1000 : abbreviation ? 300 : 40;
                     casts = false;
                     c.inlined = small(c.value, budget, abbreviation);
                     c.casts_inside = casts;
@@ -1280,10 +1291,32 @@ struct Machine {
         if (debug > 1 || is_constant(get_app_fn(e))) std::cerr << (debug > 1 ? e : get_app_fn(e));
         else std::cerr << "<term>";
     }
-    // Print where a run got stuck.
-    void describe(Word w) const {
+    Word follow(Word w) const {
         if ((w & 7) == 4) w = regs[w >> 3];
         for (int i = 0; i < 100 && (w & 7) == 0 && (heap[w >> 3] & 15) == 7; ++i) w = heap[(w >> 3) + 1];
+        return w;
+    }
+    // Whether a run got stuck at a cast in code that does not know the types.
+    bool lacks_types() {
+        if (st[0] == 1) return is_type(st[2]);
+        if (st[0] != 0) return false;
+        Word const * p = &code[st[1]];
+        return *p == Stuck || (*p == Same && (is_type(p[1]) || is_type(p[2])));
+    }
+    bool is_type(Word w) {
+        w = follow(w);
+        if (w == erased) return true;
+        if ((w & 7) != 2) return false;
+        expr const & e = sources[w >> 3];
+        if (is_sort(e) || is_pi(e)) return true;
+        expr const & head = get_app_fn(e);
+        if (!is_constant(head)) return false;
+        auto const & info = fact(const_name(head)).info;
+        return info && info->is_inductive();
+    }
+    // Print where a run got stuck.
+    void describe(Word w) const {
+        w = follow(w);
         if (w & 1) std::cerr << (w >> 1);
         else if (w == proof || w == erased) std::cerr << (w == proof ? "<proof>" : "<type>");
         else if ((w & 7) == 0) std::cerr << "<object " << (heap[w >> 3] & 0xffffffff) << ">";
@@ -1326,9 +1359,11 @@ struct Machine {
         if (!budget) return none_expr(); // would mean no limit
         scope_heartbeat used(0);
         scope_max_heartbeat most(budget);
+        uint64_t before = get_num_heartbeats();
         try {
             expr r = type_checker(*env).whnf(e);
             trial_cost = heartbeats();
+            trial_allocations = get_num_heartbeats() - before;
             if (is_atom(r)) return some_expr(r);
         } catch (throwable &) {}
         return none_expr();
@@ -1402,6 +1437,10 @@ struct Machine {
                 }
             } else {
                 if (debug) explain();
+                if (!typed && static_cast<long>(st[6] - begin) < credit && lacks_types()) {
+                    count(stats.steps, st[6] - begin);
+                    throw Restart{true};
+                }
                 return none_expr();
             }
         }
@@ -1428,7 +1467,7 @@ struct Machine {
         {
             // Lean's own reduction must find the counter unchanged if it has to
             // start over. Every limit except cancellation declines.
-            scope_heartbeat scope(0);
+            Uncounted scope;
             auto give_up = [&] { restore.ok = restore.intact = false; credit = 0; broken = true; reason = "resource limit"; };
             try { r = attempt(e, reason, restore.intact, restore.ok, limit); }
             catch (throwable &) { give_up(); }
@@ -1449,7 +1488,10 @@ struct Machine {
             // The next terms are probably of the same kind.
             credit = 0;
             count(stats.outrun, 1);
-            if (limit) charge(trial_cost);
+            if (blooded::mode == blooded::Mode::blood) {
+                if (limit) charge(trial_cost);
+                add_heartbeats(trial_allocations);
+            }
         } else {
             credit -= static_cast<long>(spent) + 1000;
             count(stats.declined, 1);
@@ -1566,17 +1608,20 @@ static std::unique_ptr<Machine> machine(environment const & env) {
     if (!m || !m->renew(env)) { m.reset(); m.reset(new Machine(env)); }
     return m;
 }
+// For the next checker. If nobody needs the machine, it ends without the lock.
+static void store(std::unique_ptr<Machine> & m) {
+    try { if (!m || !m->retire()) return; } catch (std::bad_alloc &) { return; }
+    std::lock_guard<std::mutex> guard(idle.lock);
+    if (idle.machines.size() >= max_idle || !idle.regions.empty()) return;
+    if (m->borrowed.on) { m->borrowed.on = false; --idle.borrowed; }
+    idle.machines.push_back(m.release());
+}
 static void release(void * key) {
-    std::vector<std::unique_ptr<Machine>> late; // to destroy without the lock
     for (size_t i = sessions.size(); i-- > 0;) {
         if (sessions[i].key != key) continue;
         std::unique_ptr<Machine> m = std::move(sessions[i].machine);
         sessions.erase(sessions.begin() + i);
-        try { if (!m || !m->retire()) continue; } catch (std::bad_alloc &) { continue; }
-        std::lock_guard<std::mutex> guard(idle.lock);
-        if (idle.machines.size() >= max_idle || !idle.regions.empty()) { late.push_back(std::move(m)); continue; }
-        if (m->borrowed.on) { m->borrowed.on = false; --idle.borrowed; }
-        idle.machines.push_back(m.release());
+        store(m);
     }
 }
 
@@ -1634,13 +1679,13 @@ static optional<expr> evaluate(environment const & env, local_ctx const & lctx, 
     expr const & e = *closed;
     if (!s.machine) s.machine = machine(env);
     optional<expr> r;
-    try { r = s.machine->run(e); }
-    catch (Stale &) {
+    for (bool done = false; !done;) try { r = s.machine->run(e); done = true; }
+    catch (Restart const & why) {
         // Start over without the translations of earlier checkers.
-        count(stats.stale, 1);
+        bool typed = why.typed || s.machine->typed;
+        if (why.typed) store(s.machine); else count(stats.stale, 1);
         s.machine.reset();
-        s.machine.reset(new Machine(env));
-        r = s.machine->run(e);
+        s.machine.reset(new Machine(env, typed));
     }
     if (!r) return r;
     if (blooded::mode == blooded::Mode::blood) {

@@ -37,7 +37,7 @@ shared = {"Tables"}
 limits = {"Chains": ("steps", 300_000_000), "CastChains": ("steps", 200_000_000), "LetChains": ("steps", 5_000_000),
           "LetMatch": ("steps", 200_000), "SharedOperands": ("host_ops", 500), "Unrolled": ("steps", 600_000_000),
           "GenericChains": ("steps", 3_000_000), "PairChains": ("steps", 300_000_000),
-          "ManyTerms": ("steps", 200_000_000)}
+          "ManyTerms": ("steps", 200_000_000), "Records": ("steps", 30_000_000)}
 # The size of thread stacks in KiB.
 stacks = {"DeepComponents": 1024}
 
@@ -49,12 +49,17 @@ def lean(exe, source, mode="original", cache="standard", limit=170):
     return subprocess.run([exe, "-j2", *stack, source], env=env, cwd=root, text=True, capture_output=True, timeout=limit)
 
 
+class StockTimeout(RuntimeError):
+    pass
+
+
 def check(source, cache="standard", renamed=False):
     valid = not source.stem.startswith("Invalid")
     renamed |= source.stem in same_names
     reference = lean(stock, source)
     if reference.returncode != (0 if valid else 1):
-        raise RuntimeError(f"{source}: unexpected stock verdict\n{reference.stdout}{reference.stderr}")
+        error = StockTimeout if "(deterministic) timeout" in reference.stdout else RuntimeError
+        raise error(f"{source}: unexpected stock verdict\n{reference.stdout}{reference.stderr}")
     lines = []
     for mode in modes:
         run = lean(experimental, source, mode, cache)
@@ -96,7 +101,11 @@ def main():
     def fuzz_long(seed):
         path = generated / f"Long{seed}.lean"
         subprocess.run([sys.executable, root / "tests/fuzz_long.py", "--seed", str(seed), "--out", path], check=True)
-        return check(path)
+        try:
+            return check(path)
+        except StockTimeout:  # Lean's elaborator gives up on some chains of definitions
+            if seed > 10**6: raise
+            return fuzz_long(seed + 10**6)
 
     def fuzz_names(seed):
         path = generated / f"Names{seed}.lean"

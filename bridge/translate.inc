@@ -52,20 +52,44 @@ Compiler::Head Compiler::look(Block & b, Val const & v, std::vector<Val> & args)
     unsigned long before = spent;
     flet<unsigned> deeper(inside, inside + 1);
     Head h = expose(b, v, args, Mode::Peek);
-    if (h.kind != Kind::Ctor && h.kind != Kind::Prim && h.kind != Kind::Literal && spent > before + 200) m.tedious.insert(v.e);
+    if (h.kind != Kind::Ctor && h.kind != Kind::Prim && h.kind != Kind::Literal && h.kind != Kind::Lambda && spent > before + 200)
+        m.tedious.insert(v.e);
     return h;
 }
 
+// What a term does first, without the arguments and projections around it.
+static expr const & origin(expr const & e) {
+    expr const * f = &e;
+    while (is_app(*f) || is_proj(*f) || is_mdata(*f)) f = is_app(*f) ? &app_fn(*f) : is_proj(*f) ? &proj_expr(*f) : &mdata_expr(*f);
+    return *f;
+}
 // Whether a projection of a closed term gets its own code. This ends long chains.
 // Also, all branches of a match can go on with the same state of an unrolled loop.
 bool Compiler::separate(expr const & whole, unsigned projections, bool applied, Mode mode) {
-    bool state = branches && mode != Mode::Peek && Machine::weigh(whole, large_state, nullptr) > large_state;
-    if (!state && projections <= (hurried ? 4 : 20)) return false;
-    if (!applied) return true;
     // The code for a function that casts would not know the types.
-    expr const * f = &whole;
-    while (is_app(*f) || is_proj(*f) || is_mdata(*f)) f = is_app(*f) ? &app_fn(*f) : is_proj(*f) ? &proj_expr(*f) : &mdata_expr(*f);
-    return !is_constant(*f) || !m.constant(const_name(*f)).casts_inside;
+    expr const & f = origin(whole);
+    if (applied && (m.typed || (is_constant(f) && m.constant(const_name(f)).casts_inside))) return false;
+    return projections > (hurried ? 4 : 20) ||
+        (branches && mode != Mode::Peek && Machine::weigh(whole, large_state, nullptr) > large_state);
+}
+// The function that such a projection gives, if it is short. Its code is better
+// where the arguments are known. The step of an unrolled loop is not reduced for this.
+bool Compiler::short_function(Block & b, Val & v, std::vector<Val> & args) {
+    if (args.empty() || is_lambda(origin(v.e))) return false;
+    std::vector<Val> inner;
+    Head h = look(b, v, inner);
+    if (h.kind != Kind::Lambda && h.kind != Kind::Global) return false;
+    size_t size = Machine::weigh(h.val.e, large_state, nullptr);
+    if (size > large_state) return false;
+    std::vector<Val> parts = inner;
+    unsigned range = h.val.env < 0 ? 0 : get_loose_bvar_range(h.val.e), i = 0;
+    for (int env = h.val.env; i < range && env >= 0; ++i, env = envs[env].parent)
+        if (has_loose_bvar(h.val.e, i)) parts.push_back(envs[env].value);
+    for (Val const & w : parts)
+        if (!is_closed(w) || (size += Machine::weigh(w.e, large_state, nullptr)) > large_state) return false;
+    args.insert(args.end(), inner.begin(), inner.end());
+    v = h.val;
+    return true;
 }
 
 Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed) {
@@ -190,8 +214,11 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             v = {-1, e, v.env, v.depth};
             std::vector<Val> inner;
             Val const whole = sub(proj_expr(e));
-            if (is_closed(whole) && !conversion && separate(whole.e, ++projections, !args.empty(), mode))
-                return {Kind::Proj, {-1, update_proj(e, whole.e), -1, v.depth}, nullptr, true};
+            if (is_closed(whole) && !conversion && separate(whole.e, ++projections, !args.empty(), mode)) {
+                v = {-1, update_proj(e, whole.e), -1, v.depth};
+                if (short_function(b, v, args)) continue;
+                return {Kind::Proj, v, nullptr, true};
+            }
             Head h = look(b, whole, inner);
             if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
                 if (h.info->induct != proj_sname(e)) throw Unsupported();
