@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/env.sh"
 cd "$BUILD"
 # Never link this stub into the production executable.
-leanc -I. -o fault-test lean.o shell.o type_checker.o "$ROOT/tests/fault.c" -Wl,--export-dynamic,--wrap=lean_compacted_region_free
+leanc -I. -o fault-test lean.o shell.o type_checker.o module.o "$ROOT/tests/fault.c" -Wl,--export-dynamic
 export LEAN_PATH="$LEAN_HOME/lib/lean" BLOODED_PROFILE=1
 for source in Invalid InvalidFold InvalidList InvalidPacked; do
     # Without protection the stub proves a false statement. This shows that the

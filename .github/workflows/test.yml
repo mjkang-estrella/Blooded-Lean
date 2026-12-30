@@ -16,3 +16,4 @@ jobs:
       - run: scripts/bootstrap.sh
       - run: scripts/test.py
       - run: scripts/fault-test.sh
+      - run: scripts/plugin-test.sh

@@ -366,3 +366,15 @@
          if (m_counter > 0) add_heartbeats(m_counter);
      }
      bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }
+--- a/src/library/module.cpp
++++ b/src/library/module.cpp
+@@ -620,7 +620,8 @@
+     }
+ }
+ 
+-extern "C" LEAN_EXPORT obj_res lean_compacted_region_free(obj_arg region, object *) {
++// Blooded-Lean: `lean_compacted_region_free` in machine.inc calls this.
++extern "C" obj_res blooded_free_region(obj_arg region, object *) {
+     char * buffer = region_buffer(region);
+     size_t full_sz = region_size(region);
+     bool is_mmap = lean_ctor_get_uint8(region, sizeof(void*) * 5) != 0;

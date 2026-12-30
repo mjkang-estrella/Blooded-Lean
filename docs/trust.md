@@ -80,9 +80,11 @@ constant. The points that need care are listed here.
   A machine moves to another thread only after all Lean objects it holds were
   marked for atomic reference counts.
 - **Unmapped files.** Objects of an imported file have no reference count, and
-  Lean unmaps the file on request of the program that imported it. The build
-  redirects that function. It destroys all idle machines, and the last thread that
+  Lean unmaps the file on request of the program that imported it. The patch gives
+  Lean's function another name, and the bridge defines the one that programs and
+  loaded libraries call. It destroys all idle machines, and the last thread that
   still destroys or uses a machine with code from earlier checkers unmaps the file.
+  A constant in a result has its name from the environment of the caller.
 
 The machine can succeed on a term where official Lean runs out of heartbeats,
 memory or stack, and heartbeats are counted differently. Such a proof still
@@ -128,6 +130,8 @@ to repeated work under resource limits.
 - [scripts/fault-test.sh](../scripts/fault-test.sh) links a substitute that
   calls every proposition true. Shadow mode must report it and reject the proof.
   With an injected trap, blood mode must fall back and reject.
+- [scripts/plugin-test.sh](../scripts/plugin-test.sh) loads compiled Lean code
+  that unmaps files the machine has used.
 - Several files in `tests/conformance` come from an adversarial review. They
   contain statements that earlier versions accepted by mistake, `False` among
   them, and programs that took exponential time.

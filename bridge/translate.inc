@@ -61,7 +61,11 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             return {Kind::Variable, v};
         }
         expr const e = strip(v.e);
-        auto sub = [&](expr const & s) { return closure(s, v.env); };
+        auto sub = [&](expr const & s) {
+            Val r = closure(s, v.env);
+            if (v.env < 0) r.depth = v.depth;
+            return r;
+        };
         switch (e.kind()) {
         case expr_kind::BVar: v = sub(e); continue;
         case expr_kind::MData: continue;
@@ -70,28 +74,29 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             // Without the prelude the name can stand for something else.
             if (auto const & string = m.fact(name("String")).info; !string || !string->is_inductive()) throw Unsupported();
             v = {-1, string_lit_to_constructor(e), -1};
+            if (m.inner != Machine::Term) m.constants += Machine::weigh(v.e, max_constants, nullptr); // not part of e
             continue;
         case expr_kind::Sort: case expr_kind::Pi: return {Kind::Junk, v};
         case expr_kind::FVar: case expr_kind::MVar: throw Unsupported();
         case expr_kind::App: args.push_back(sub(app_arg(e))); v = sub(app_fn(e)); continue;
         case expr_kind::Lambda: {
-            if (args.empty()) return {Kind::Lambda, {-1, e, v.env}};
+            if (args.empty()) return {Kind::Lambda, {-1, e, v.env, v.depth}};
             if (!functions.empty() && !conversion) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
             Val a = args.back();
             args.pop_back();
-            int env = extend(v.env, bind(b, a, binding_body(e)));
+            int env = extend(v.env, bind(b, a, binding_body(e)), v.depth);
             v = closure(binding_body(e), env);
             continue;
         }
         case expr_kind::Let: {
-            int env = extend(v.env, bind(b, ground(sub(let_value(e))), let_body(e)));
+            int env = extend(v.env, bind(b, ground(sub(let_value(e))), let_body(e)), v.depth);
             v = closure(let_body(e), env);
             continue;
         }
         case expr_kind::Const: {
             if (e == *g_nat_zero) return {Kind::Literal, {-1, mk_lit(lean::literal(nat())), -1}};
             Constant_ const & info = m.constant(const_name(e));
-            v = {-1, e, -1};
+            v = {-1, e, -1, v.depth};
             if (length(const_levels(e)) != info.universes) throw Unsupported();
             if (info.op != None) {
                 size_t need = info.op == Succ ? 1 : 2;
@@ -100,10 +105,10 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             }
             switch (info.kind) {
             case Constant_::Definition:
-                if (args.size() >= info.arity && inlines && (info.inlined ||
-                        std::count_if(args.begin(), args.end(), [&](Val & a) { return unfinished(b, a); }))) {
+                if (args.size() >= info.arity && inlines && ((info.inlined && (conversion || !too_deep(v, info))) ||
+                        std::any_of(args.begin(), args.end(), [&](Val & a) { return unfinished(b, a); }))) {
                     --inlines;
-                    v = {-1, m.instance(info, e), -1};
+                    v = {-1, m.instance(info, e), -1, v.depth + weight(info)};
                     continue;
                 }
                 return {Kind::Global, v, &info};
@@ -152,7 +157,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::Proj: {
             unsigned index;
             if (!to_proj_idx(proj_idx(e), index)) throw Unsupported();
-            v = {-1, e, v.env};
+            v = {-1, e, v.env, v.depth};
             std::vector<Val> inner;
             Head h = expose(b, sub(proj_expr(e)), inner, Mode::Peek);
             if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
@@ -752,10 +757,10 @@ std::optional<Val> Compiler::waiting(Block & b, Val const & v) {
     int env = -1;
     expr e = *f;
     for (unsigned i = n; i-- > 0;) {
-        env = extend(env, args[i]);
+        env = extend(env, args[i], v.depth);
         e = mk_app(e, mk_bvar(nat(i)));
     }
-    return Val{-1, e, env};
+    return Val{-1, e, env, v.depth};
 }
 
 // An operand for a value that may never be needed.
@@ -800,7 +805,7 @@ Operand Compiler::atom(Block & b, Val const & v) {
         expr const * body = &h.val.e;
         int env = h.val.env;
         for (unsigned i = 0; i < n; ++i) {
-            env = extend(env, variable(runtime(c, {Operand::Arg, false, i}, true)));
+            env = extend(env, variable(runtime(c, {Operand::Arg, false, i}, true)), h.val.depth);
             body = &binding_body(*body);
         }
         tail(c, closure(*body, env), {});
@@ -863,6 +868,7 @@ Operand Compiler::close(Block & b, Block & child) {
             : child.function ? m.add_global(Function, address, child.arity, 0, expr(), false)
                              : m.add_global(Constant, address, 0, address, expr(), false);
         if (known == m.anonymous.end()) m.anonymous.emplace(address, g);
+        m.parts.push_back(g);
         return {Operand::Const, child.function, global_word(g)};
     }
     unsigned dst = b.next;
@@ -941,6 +947,7 @@ Word Compiler::finish(Block & b) {
     }
     m.code.insert(m.code.end(), image.begin(), image.end());
     m.blocks.emplace(hash, start);
+    m.finished.emplace_back(hash, start);
     return start;
 }
 

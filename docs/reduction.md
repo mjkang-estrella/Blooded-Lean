@@ -31,8 +31,10 @@ The [compiler](../bridge/translate.inc) works on demand, one constant or closed
 subterm at a time.
 
 - Beta, let, projection and matches on known constructors disappear during
-  translation. Small definitions are inlined. A local function with several uses
-  is expanded up to 64 times per unit and becomes a closure after that.
+  translation. Small definitions are inlined. A long chain, where each definition
+  calls the next one, would appear again in the code of every entry, so a definition
+  inside too many others becomes a call. A local function with several uses is
+  expanded up to 64 times per unit and becomes a closure after that.
 - A recursor becomes a local recursive function over its major premise.
   Lambdas shared by all step functions become extra parameters. A fold with an
   accumulator is a loop without closures.
@@ -74,7 +76,8 @@ can be large and rarely appear again. Small terms and closed parts that no run
 needed yet stay until their total size reaches a limit. Parts of a constant are
 no terms in this sense, so a large table stays translated as long as it is in use.
 If only idle machines still refer to a constant, because its environment is gone,
-its size counts towards a limit too. Lean checks declarations on many short-lived
+its size counts towards a limit too. A machine looks for such constants from time to
+time, for large ones more often. Lean checks declarations on many short-lived
 threads, so idle machines are shared by all threads.
 
 ## Evaluation

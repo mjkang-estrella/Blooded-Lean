@@ -14,7 +14,7 @@ fi
 
 # Use the release toolchain's clang, runtime and archives. Only headers come
 # from the pinned Debian packages. Do not install anything on the host.
-mkdir -p sys lib patched/src/kernel
+mkdir -p sys lib patched/src/{kernel,library}
 while read -r hash path; do
     file=${path##*/}
     if [[ ! -f $file ]]; then
@@ -42,15 +42,17 @@ export LIBRARY_PATH="$BUILD/lib:$glibc${LIBRARY_PATH:+:$LIBRARY_PATH}"
 )
 sed "s/@GIT_SHA1@/$LEAN_REV/" lean4/src/githash.h.in >githash.h
 cp lean4/src/kernel/{type_checker,instantiate,abstract,replace_fn,expr_eq_fn}.cpp patched/src/kernel/
+cp lean4/src/library/module.cpp patched/src/library/
 (cd "$ROOT"; git apply --directory=.build/patched patches/lean-4.33.1.patch)
 u=$BUILD/sys/usr
-clang -c -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -DLEAN_USE_GMP -fPIC -nostdinc \
+clang -c -std=c++20 -O3 -DNDEBUG -DLEAN_MULTI_THREAD -DLEAN_USE_GMP -DLEAN_MMAP -fPIC -nostdinc \
     -I. -I"$ROOT/bridge" -I"$LEAN_HOME/include" -Ilean4/src \
     -isystem "$u/lib/llvm-22/include/c++/v1" -isystem "$u/lib/llvm-22/lib/clang/22/include" \
     -isystem "$u/include/x86_64-linux-gnu" -isystem "$u/include" \
-    lean4/src/shell/lean.cpp lean4/src/util/shell.cpp patched/src/kernel/{type_checker,instantiate,abstract,replace_fn,expr_eq_fn}.cpp
+    lean4/src/shell/lean.cpp lean4/src/util/shell.cpp patched/src/kernel/{type_checker,instantiate,abstract,replace_fn,expr_eq_fn}.cpp \
+    patched/src/library/module.cpp
 # The patched objects satisfy the symbols of these files before libleancpp.a.
 # Export the executable's symbols for Lean's interpreter.
-leanc -o blooded-lean.new lean.o shell.o type_checker.o instantiate.o abstract.o replace_fn.o expr_eq_fn.o libblooded.a -Wl,--export-dynamic,--wrap=lean_compacted_region_free
+leanc -o blooded-lean.new lean.o shell.o type_checker.o instantiate.o abstract.o replace_fn.o expr_eq_fn.o module.o libblooded.a -Wl,--export-dynamic
 mv blooded-lean.new blooded-lean
 echo "Built $BUILD/blooded-lean"

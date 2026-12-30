@@ -23,6 +23,11 @@ def attempt (env : Environment) (heartbeats depth n : Nat) : String :=
 run_cmd do
   let env ← getEnv
   let run (h r n : Nat) : String := (Task.spawn (prio := .dedicated) fun _ => attempt env h r n).get
+  -- The machine needs less depth than the kernel, so the exact limit may differ. The first
+  -- attempts are too deep even for the preparation.
+  for (limit, least) in [(1, 5), (2, 20)] do
+    let results := (List.range (16 * limit)).reverse.map (run 0 limit)
+    let deep := (results.takeWhile (· == "deep")).length
+    let sound := (results.drop deep).all (· == "ok")
+    IO.println s!"depth {16 * limit}: {sound && deep ≥ 4 && 16 * limit - deep ≥ least}"
   IO.println s!"heartbeats: {[10, 50, 5000].map fun h => run h 0 0}"
-  IO.println s!"depth 16: {(List.range 16).map fun n => run 0 1 n}"
-  IO.println s!"depth 32: {(List.range 32).map fun n => run 0 2 n}"

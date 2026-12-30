@@ -16,6 +16,7 @@ elan toolchain install "$(cat lean-toolchain)"
 scripts/bootstrap.sh
 scripts/test.py
 scripts/fault-test.sh
+scripts/plugin-test.sh
 BLOODED_KERNEL=shadow BLOODED_PROFILE=1 ./blooded-lean tests/Valid.lean
 BLOODED_KERNEL=blood BLOODED_PROFILE=1 ./blooded-lean benchmarks/Arithmetic.lean
 BLOODED_KERNEL=shadow BLOODED_PROFILE=1 ./blooded-lean benchmarks/WeightedList.lean

@@ -15,11 +15,13 @@ def proof (k depth : Nat) : Expr :=
     | d + 1, x => mkApp3 (mkConst ``And.left) lt lt (mkApp4 (mkConst ``And.intro) lt lt (go d (2 * x)) (go d (2 * x + 1)))
   go depth 1
 
-/-- Resident memory in kB. -/
-def resident : IO Nat := do
-  let status ← IO.FS.readFile "/proc/self/status"
-  let some line := (status.splitOn "\n").find? (·.startsWith "VmRSS") | return 0
-  return (line.toList.filter Char.isDigit).foldl (fun n c => 10 * n + (c.toNat - 48)) 0
+/-- Memory of the process in kB, without files. -/
+def used : IO Nat := do
+  let lines := (← IO.FS.readFile "/proc/self/status").splitOn "\n"
+  let kB (key : String) := match lines.find? (·.startsWith key) with
+    | some line => (line.toList.filter Char.isDigit).foldl (fun n c => 10 * n + (c.toNat - 48)) 0
+    | none => 0
+  return kB "RssAnon" + kB "VmSwap"
 
 run_cmd do
   let env ← getEnv
@@ -36,8 +38,8 @@ run_cmd do
         (List.range 40).map fun _ => (Kernel.whnf env {} e).toOption
       for t in tasks do for r in t.get do unless r == some (mkRawNatLit (i + 1)) do throw (IO.userError "wrong value")
   for i in [0:20] do run i
-  let before ← resident
+  let before ← used
   for i in [20:110] do run i
-  let after ← resident
+  let after ← used
   -- The constants take more than 500 MB in total.
   IO.println s!"{if after < before + 200000 then "bounded" else "growing"}"

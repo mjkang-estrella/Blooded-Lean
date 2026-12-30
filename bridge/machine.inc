@@ -138,7 +138,7 @@ constexpr size_t max_idle = 32;
 // they go first. If some of them are in use, the last one frees the file. Until
 // then no machine becomes idle, so this does not take longer than the checkers
 // that run now.
-extern "C" lean_object * __real_lean_compacted_region_free(lean_object * region, lean_object * world);
+extern "C" lean_object * blooded_free_region(lean_object * region, lean_object * world); // Lean's function
 struct Borrowed {
     bool on = false;
     void leave(std::vector<lean_object *> & regions) { // under the lock
@@ -149,7 +149,7 @@ struct Borrowed {
         if (!on) return;
         std::vector<lean_object *> regions;
         { std::lock_guard<std::mutex> guard(idle.lock); leave(regions); }
-        for (lean_object * r : regions) lean_dec(__real_lean_compacted_region_free(r, lean_box(0)));
+        for (lean_object * r : regions) lean_dec(blooded_free_region(r, lean_box(0)));
     }
 };
 
@@ -162,7 +162,7 @@ constexpr Word steps_per_heartbeat = 16; // Lean charges at least one per reduct
 constexpr size_t max_products = 1 << 21; // words of recent results
 // Limits for translations that are kept for the next checker.
 constexpr size_t max_code = 1 << 20, max_globals = 1 << 15, max_sites = 3000;
-constexpr size_t small_term = 64, max_waiting = 1 << 18, max_constants = 1 << 20; // nodes
+constexpr size_t small_term = 64, max_waiting = 1 << 18, max_constants = 1 << 20, large_constant = 1 << 12; // nodes
 constexpr size_t max_terms = 1 << 20; // to keep for terms with let variables
 // Trials of Lean's reduction, see Machine::trial. Each gets 2% of the time so
 // far, in seconds of processor time, which makes 4% together.
@@ -198,7 +198,7 @@ struct Disable { Disable() { ++disabled; } ~Disable() { --disabled; } };
 // The equations of Nat that the translation applies to variables. Lean computes
 // with numerals by the names of the operations, but variables follow the
 // definitions, and a file without the prelude could define them differently.
-static bool usual_arithmetic(environment const & env) {
+static bool check_arithmetic(environment const & env) {
     Disable guard;
     scope_heartbeat scope(0);
     expr nat_type = mk_constant("Nat"), x = mk_bvar(nat(0)), y = mk_bvar(nat(1)), zero = mk_lit(literal(nat(0)));
@@ -213,6 +213,28 @@ static bool usual_arithmetic(environment const & env) {
             same(*g_nat_add, mk_app(*g_nat_add, y, zero), y) && same(*g_nat_sub, mk_app(*g_nat_sub, y, zero), y) &&
             same(*g_nat_mod, mk_app(*g_nat_mod, zero, x), zero);
     } catch (throwable &) { return false; } // also at a limit
+}
+// Imported constants refer only to imported ones, and Lean looks among those
+// first. So the answer holds for all environments with the same table of
+// imports, if this has the operations. Lean marks the one of a file as
+// persistent. Such an object never changes, and its address is only used again if
+// it was part of a file.
+static std::atomic<object *> usual_imports{nullptr};
+static bool usual_arithmetic(environment const & env) {
+    object * constants = cnstr_get(env.raw(), 0), * imports = cnstr_get(constants, 0);
+    if (imports == usual_imports.load(std::memory_order_relaxed)) return true;
+    if (!check_arithmetic(env)) return false;
+    if (!lean_is_persistent(imports)) return true;
+    // The same environment in the stage before the first constant of its own.
+    object * early = alloc_cnstr(cnstr_tag(constants), 2, 1);
+    for (unsigned i = 0; i < 2; ++i) { inc(cnstr_get(constants, i)); cnstr_set(early, i, cnstr_get(constants, i)); }
+    cnstr_set_uint8(early, 2 * sizeof(object *), 1);
+    environment before = env.set_diag(env.get_diag()); // a copy
+    dec(cnstr_get(before.raw(), 0));
+    cnstr_set(before.raw(), 0, early);
+    for (expr const * e : {g_nat_add, g_nat_sub, g_nat_mod}) if (!before.find(const_name(*e))) return true;
+    usual_imports.store(imports, std::memory_order_relaxed);
+    return true;
 }
 
 // What the environment says about a name, and what the translation made of it.
@@ -252,23 +274,29 @@ struct Machine {
     // Translations outlive a type checker. The next one may have another
     // environment, so their globals are pending again until all facts they
     // depend on are found to be the same.
-    struct Unit { Word kind = Pending, address = 0, arity = 0; std::vector<Fact *> facts; };
+    struct Unit {
+        Word kind = Pending, address = 0, arity = 0;
+        std::vector<Fact *> facts;
+        std::vector<unsigned> blocks; // globals of closed blocks in the code
+    };
     std::vector<Unit> units;         // for each global
-    std::vector<unsigned> confirmed; // globals that this checker can use
+    std::vector<unsigned> confirmed; // globals that this checker can use, beside those of their closed blocks
     unsigned checker = 1;
     std::vector<Fact *> * record = nullptr; // facts used by the current translation
     size_t recording = 0, recordings = 0;
     std::vector<object_ref> fresh;   // objects kept since the last checker
     std::vector<unsigned> closed;    // globals of terms since the last checker
     std::vector<expr> instances;     // of constants since the last checker
-    // Constants without the imported ones: found since the last checker, still
-    // in use elsewhere, and kept only by machines.
-    std::vector<lean_object *> found, live, dead;
-    size_t due = 0;                  // see release_constants
+    // Constants without the imported ones: found since the last checker, small
+    // and large ones in use elsewhere, and those that only machines keep.
+    std::vector<lean_object *> found, live[2], dead;
+    size_t due[2] = {};              // see release_constants
     size_t waiting = 0, constants = 0; // size of the terms and constants that are kept, see weigh
     std::vector<std::pair<expr, Word>> literals;
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
+    std::vector<std::pair<Word, Word>> finished; // new blocks of the current translation, like `blocks`
+    std::vector<unsigned> parts;     // and globals of the closed blocks that it uses
     static constexpr long first_credit = 1L << 26, first_cast_credit = 1L << 29;
     long credit = first_credit;      // steps that declined runs may still waste
     long cast_credit = first_cast_credit; // steps that runs may spend mostly on comparisons
@@ -304,11 +332,12 @@ struct Machine {
         for (int i = 0; i < 3; ++i) if (size[i] > room[i]) return false;
         env.reset();
         forget();
-        for (unsigned g : confirmed) std::fill_n(glob.data() + 4 * static_cast<size_t>(g), 4, 0);
+        // Atoms depend on the environment as much as the globals in the code.
+        for (unsigned g : confirmed) {
+            for (unsigned b : units[g].blocks) unset(b);
+            std::fill_n(glob.data() + 4 * static_cast<size_t>(g), 4, 0);
+        }
         confirmed.clear();
-        // The remaining values belong to closed blocks. They depend on the
-        // environment as much as the globals that such a block refers to.
-        for (size_t g = 0; g < glob.size(); g += 4) if (glob[g] == Evaluated) { glob[g] = Constant; glob[g + 1] = glob[g + 3]; }
         if (!release_terms()) return false;
         for (Space * p : {&heap, &spare, &stack, &memo}) if (p->size() > retained) p->release();
         if (heap.size() < first_heap) heap.resize(first_heap);
@@ -367,37 +396,45 @@ struct Machine {
         closed.clear();
         return true;
     }
+    static size_t weigh(lean_object * constant, size_t limit, std::unordered_set<lean_object *> * seen) {
+        constant_info const info(constant, true);
+        size_t n = weigh(info.get_type(), limit, seen);
+        if (info.has_value(true)) n += weigh(info.get_value(true), limit, seen);
+        if (info.is_recursor())
+            for (recursor_rule const & rule : info.to_recursor_val().get_rules()) if (n <= limit) n += weigh(rule.get_rhs(), limit, seen);
+        return n;
+    }
     // Constants usually stay in use, so their size does not matter. Limit those
     // of environments that are gone. The references to such a constant are those
     // of the machines. Asking for each of them takes time, so that waits until
-    // enough other work is done.
+    // enough other work is done, separately for the few large ones.
     bool release_constants() {
         std::unordered_set<lean_object *> seen;
         for (expr const & e : instances) if ((constants += weigh(e, max_constants, &seen)) > max_constants) return false;
         instances.clear();
-        due += 64 + found.size();
-        live.reserve(live.size() + found.size());
-        dead.reserve(dead.size() + live.size() + found.size()); // no exceptions below
-        size_t before = dead.size(), remaining = 0;
+        size_t added[2] = {}, before = dead.size();
+        std::vector<char> large;
+        for (lean_object * o : found) { large.push_back(weigh(o, large_constant, nullptr) > large_constant); ++added[large.back()]; }
+        for (int k = 0; k < 2; ++k) live[k].reserve(live[k].size() + added[k]);
+        dead.reserve(before + live[0].size() + live[1].size() + found.size()); // no exceptions below
         {
             std::lock_guard<std::mutex> guard(idle.lock);
-            for (lean_object * o : found) { ++idle.held[o]; live.push_back(o); }
+            for (size_t i = 0; i < found.size(); ++i) { ++idle.held[found[i]]; live[large[i]].push_back(found[i]); }
             found.clear();
-            if (due < live.size()) return true;
-            for (lean_object * o : live) {
-                int references = std::abs(lean_internal_get_rc(o)); // 0 if nobody counts
-                if (references && static_cast<unsigned>(references) <= idle.held.find(o)->second) dead.push_back(o);
-                else live[remaining++] = o;
+            for (int k = 0; k < 2; ++k) {
+                due[k] += 64 + added[k];
+                if (due[k] < live[k].size()) continue;
+                due[k] = 0;
+                size_t remaining = 0;
+                for (lean_object * o : live[k]) {
+                    int references = std::abs(lean_internal_get_rc(o)); // 0 if nobody counts
+                    if (references && static_cast<unsigned>(references) <= idle.held.find(o)->second) dead.push_back(o);
+                    else live[k][remaining++] = o;
+                }
+                live[k].resize(remaining);
             }
         }
-        live.resize(remaining);
-        due = 0;
-        for (size_t i = before; i < dead.size(); ++i) {
-            constant_info const info(dead[i], true);
-            constants += weigh(info.get_type(), max_constants, &seen);
-            if (info.has_value(true)) constants += weigh(info.get_value(true), max_constants, &seen);
-            if (constants > max_constants) return false;
-        }
+        for (size_t i = before; i < dead.size(); ++i) if ((constants += weigh(dead[i], max_constants, &seen)) > max_constants) return false;
         return true;
     }
     // Start over with another environment.
@@ -424,7 +461,7 @@ struct Machine {
         std::unique_ptr<Buffers> b(new Buffers());
         exchange(*b);
         std::lock_guard<std::mutex> guard(idle.lock);
-        for (auto * list : {&live, &dead}) for (lean_object * o : *list) {
+        for (auto * list : {&live[0], &live[1], &dead}) for (lean_object * o : *list) {
             auto it = idle.held.find(o);
             if (!--it->second) idle.held.erase(it);
         }
@@ -529,6 +566,7 @@ struct Machine {
     }
     // Small definitions are translated in place. Which ones does not affect
     // the result, only the shape and size of the code.
+    bool casts = false; // a recursor with rule K was found, see `small`
     bool small(expr const & e, unsigned & budget, bool recursion) {
         if (budget == 0) return false;
         --budget;
@@ -539,7 +577,9 @@ struct Machine {
             if (n.is_string() && n.get_string() == "brecOn") return false;
             auto const & info = fact(n).info;
             // Casts are resolved where their types are known.
-            return !info || !info->is_recursor() || info->to_recursor_val().is_k();
+            if (!info || !info->is_recursor()) return true;
+            casts = true;
+            return info->to_recursor_val().is_k();
         }
         case expr_kind::App: return small(app_fn(e), budget, recursion) && small(app_arg(e), budget, recursion);
         case expr_kind::Lambda: return small(binding_body(e), budget, recursion);
@@ -638,7 +678,9 @@ struct Machine {
                     c.arity = lambdas(c.value);
                     bool abbreviation = info->get_hints().is_abbrev();
                     unsigned budget = abbreviation ? 300 : 40;
+                    casts = false;
                     c.inlined = small(c.value, budget, abbreviation);
+                    c.casts = casts;
                 }
             } else if (info->is_constructor()) {
                 constructor_val v = info->to_constructor_val();
@@ -1048,8 +1090,11 @@ struct Machine {
 
     // Nothing refers to the blocks and literals of an unfinished unit.
     void truncate(size_t size) {
-        for (auto it = blocks.begin(); it != blocks.end();) if (it->second >= size) it = blocks.erase(it); else ++it;
-        for (auto it = anonymous.begin(); it != anonymous.end();) if (it->first >= size) it = anonymous.erase(it); else ++it;
+        for (auto const & b : finished) {
+            anonymous.erase(b.second);
+            auto range = blocks.equal_range(b.first);
+            for (auto it = range.first; it != range.second; ++it) if (it->second == b.second) { blocks.erase(it); break; }
+        }
         while (!literals.empty() && (literals.back().second >> 3) >= size) literals.pop_back();
         code.resize(size);
     }
@@ -1077,6 +1122,8 @@ struct Machine {
             Compiler c(*this);
             struct Charge { Word & work; Compiler & c; ~Charge() { work += steps_per_node * c.spent; } } charge{work, c};
             if (attempt) { c.inlines = c.copies = 0; c.fuel = 400000; }
+            finished.clear();
+            parts.clear();
             try {
                 if (origin[g] == Name) {
                     Constant_ const & info = constant(const_name(e));
@@ -1092,8 +1139,12 @@ struct Machine {
         }
         count(stats.units, 1);
         count(stats.code_words, code.size() - before);
-        if (!address || code.size() > (1u << 27)) units[g] = {Unavailable, 0, 0, std::move(used)};
-        else units[g] = {arity ? Function : Constant, address, arity, std::move(used)};
+        if (!address || code.size() > (1u << 27)) units[g] = {Unavailable, 0, 0, std::move(used), {}};
+        else {
+            std::sort(parts.begin(), parts.end());
+            parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
+            units[g] = {arity ? Function : Constant, address, arity, std::move(used), parts};
+        }
     }
 
     Word const * wide() const { static const Word nothing = 0; return arena.data ? arena.data : &nothing; }
@@ -1163,11 +1214,16 @@ struct Machine {
         st[3] = 0; st[4] = 1; st[5] = 0; st[13] = 0; st[16] = 0; st[30] = 0;
         if (!arena.blocks.empty()) arena.clear();
         clear_memo();
-        for (size_t g = 0; g < glob.size(); g += 4) {
-            Word v = glob[g + 1];
+        auto drop = [&](unsigned g) {
+            Word kind = glob[4 * static_cast<size_t>(g)], v = glob[4 * static_cast<size_t>(g) + 1];
             auto atom = [&] { return (v & 1) || (v & 7) == 6 || ((v & 7) == 2 && glob[4 * (v >> 3)] == Nullary); };
-            if (glob[g] == Busy || (glob[g] == Evaluated && !atom())) { glob[g] = Constant; glob[g + 1] = glob[g + 3]; }
-        }
+            if (kind == Busy || (kind == Evaluated && !atom())) unset(g);
+        };
+        for (unsigned g : confirmed) { drop(g); for (unsigned b : units[g].blocks) drop(b); }
+    }
+    void unset(unsigned g) {
+        Word * p = glob.data() + 4 * static_cast<size_t>(g);
+        if (p[0] == Busy || p[0] == Evaluated) { p[0] = Constant; p[1] = p[3]; }
     }
 
     // Lean's own reduction starts over after a run that exceeded a limit, and
@@ -1192,7 +1248,11 @@ struct Machine {
         if (glob[4 * g] != Nullary || origin[g] != Name) return none_expr();
         auto info = env->find(const_name(sources[g]));
         if (!info || length(info->get_lparams()) != 0) return none_expr();
-        return some_expr(sources[g]);
+        // The name in `sources` can come from a file that an earlier user of the
+        // machine imported and unmaps while the result is still in use.
+        for (name const * b : {g_bool_true, bool_false})
+            if (info->get_name() == *b) return some_expr(mk_constant(*b));
+        return some_expr(mk_constant(info->get_name()));
     }
 
     // Whole terms can be exponentially large in print.
@@ -1500,8 +1560,9 @@ static void release(void * key) {
     }
 }
 
-// The build links every use of lean_compacted_region_free to this function.
-extern "C" LEAN_EXPORT lean_object * __wrap_lean_compacted_region_free(lean_object * region, lean_object *) {
+// The patch gives Lean's own function another name.
+extern "C" LEAN_EXPORT lean_object * lean_compacted_region_free(lean_object * region, lean_object *) {
+    usual_imports.store(nullptr, std::memory_order_relaxed);
     std::vector<Machine *> machines;
     Borrowed all; // the machines that end here count as in use until then
     {

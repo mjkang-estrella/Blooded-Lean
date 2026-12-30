@@ -39,7 +39,7 @@ struct Constant_ {
     int op = None;
     unsigned arity = 0, params = 0, fields = 0, index = 0, universes = 0;
     name induct; // of a constructor or recursor
-    bool inlined = false;
+    bool inlined = false, casts = false; // a small definition, one with a recursor that has rule K
     unsigned height = 0; // definitions with a larger one unfold first
     expr value;
     names lparams;
@@ -56,6 +56,7 @@ struct Val {
     int bind = -1;
     expr e;
     int env = -1;
+    unsigned depth = 0; // of definitions around e, see max_depth
     bool operator==(Val const & o) const {
         return bind == o.bind && (bind >= 0 || (env == o.env && (is_eqp(e, o.e) || (env < 0 && e == o.e))));
     }
@@ -70,7 +71,7 @@ struct Binding {
     int shape = -1;       // a value like data that holds only inside `region`
     Block const * region = nullptr;
 };
-struct EnvNode { Val value; int parent; bool fragile, shared = false; };
+struct EnvNode { Val value; int parent; bool fragile; unsigned depth; bool shared = false; };
 
 struct Operand {
     enum Class : uint8_t { Const, Arg, Captured, Local, Self } cls = Const;
@@ -157,6 +158,15 @@ struct Compiler {
     std::vector<Loop> loops;
     unsigned failures = 0; // split loops given up
     unsigned fuel = 60000, inlines = 1500;
+    // In a long chain each definition calls the next one, and code for each would
+    // contain all others. So a definition inside too many others is a call. Most
+    // have a height of 32 at most and need no limit. Others count more, and the
+    // height of abbreviations is unknown.
+    static unsigned const max_height = 32, max_depth = 64;
+    static unsigned weight(Constant_ const & info) { return info.height > max_height && info.height != ~0u ? 8 : 1; }
+    static bool too_deep(Val const & v, Constant_ const & info) {
+        return info.height > max_height && !info.casts && v.depth >= (info.height == ~0u ? max_depth + max_height : max_depth);
+    }
     unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
     unsigned long spent = 0;
     mutable unsigned walked = 0; // nodes of terms and environments passed by cheap searches
@@ -192,7 +202,10 @@ struct Compiler {
     }
 
     // Environments and bindings.
-    int extend(int env, Val const & v) { envs.push_back({v, env, fragile(v)}); return envs.size() - 1; }
+    int extend(int env, Val const & v, unsigned depth = 0) {
+        envs.push_back({v, env, fragile(v), env < 0 ? depth : std::max(depth, envs[env].depth)});
+        return envs.size() - 1;
+    }
     Val const & lookup(int env, unsigned i) const {
         walked += i;
         while (env >= 0 && i) { env = envs[env].parent; --i; }
@@ -211,7 +224,7 @@ struct Compiler {
             if (!bvar_idx(e).is_small()) throw Unsupported();
             return lookup(env, bvar_idx(e).get_small_value());
         }
-        return {-1, e, has_loose_bvars(e) ? env : -1};
+        return {-1, e, has_loose_bvars(e) ? env : -1, env < 0 ? 0 : envs[env].depth};
     }
     int runtime(Block & b, Operand const & o, bool permanent = false) {
         bindings.push_back({&b, false, false, {}});
