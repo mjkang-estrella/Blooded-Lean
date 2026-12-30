@@ -123,7 +123,7 @@
  optional<expr> type_checker::reduce_nat(expr const & e) {
 +    blooded::Scope measure(blooded::natural);
      unsigned nargs = get_app_num_args(e);
-+    if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag && machine::arithmetic(e, nargs))
++    if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag && machine::arithmetic(m_lctx, e, nargs))
 +        if (auto r = machine::evaluate(env(), m_lctx, m_st, e, [&] { return whnf(e); })) return r;
      if (nargs == 1) {
          expr const & f = app_fn(e);
@@ -164,13 +164,28 @@
  
      expr t = e;
      while (true) {
-@@ -1174,6 +1204,15 @@
+@@ -1098,6 +1128,14 @@
+             }
+         }
+ 
++        if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag && (has_fvar(t_n) || has_fvar(s_n))) {
++            bool swap = machine::is_atom(t_n);
++            expr const & e = swap ? s_n : t_n;
++            if ((swap || machine::is_atom(s_n)) && machine::arithmetic(m_lctx, e, get_app_num_args(e)))
++                if (auto v = machine::evaluate(env(), m_lctx, m_st, e, [&] { return whnf(e); }))
++                    return to_lbool(machine::same_atom(*v, swap ? t_n : s_n));
++        }
++
+         if (auto t_v = reduce_native(env(), t_n)) {
+             return to_lbool(is_def_eq_core(*t_v, s_n));
+         } else if (auto s_v = reduce_native(env(), s_n)) {
+@@ -1174,6 +1212,15 @@
      lbool r = quick_is_def_eq(t, s);
      if (r != l_undef) return r == l_true;
  
 +    if (blooded::mode != blooded::Mode::original && m_st_owner && !m_diag) {
 +        bool swap = machine::is_atom(t);
-+        if ((swap || machine::is_atom(s)) && machine::is_computation(swap ? s : t)) {
++        if ((swap || machine::is_atom(s)) && machine::is_computation(m_lctx, swap ? s : t)) {
 +            expr const & e = swap ? s : t;
 +            if (auto v = machine::evaluate(env(), m_lctx, m_st, e, [&] { return whnf(e); }))
 +                return machine::same_atom(*v, swap ? t : s);
@@ -180,7 +195,7 @@
      // Very basic support for proofs by reflection. If `t` has no free variables and `s` is `Bool.true`,
      // we fully reduce `t` and check whether result is `s`.
      // This code path is taken in particular when using the `decide` tactic, which produces
-@@ -1292,8 +1331,10 @@
+@@ -1292,8 +1339,10 @@
  }
  
  type_checker::~type_checker() {
@@ -192,7 +207,7 @@
  }
  
  inline static expr * new_persistent_expr_const(name const & n) {
-@@ -1321,6 +1362,12 @@
+@@ -1321,6 +1370,12 @@
      mark_persistent(g_kernel_fresh->raw());
      g_bool_true    = new name{"Bool", "true"};
      mark_persistent(g_bool_true->raw());
@@ -205,7 +220,7 @@
      g_eager_reduce = new name{"eagerReduce"};
      g_dont_care    = new_persistent_expr_const("dontcare");
      g_nat_zero     = new_persistent_expr_const({"Nat", "zero"});
-@@ -1348,6 +1395,9 @@
+@@ -1348,6 +1403,9 @@
  void finalize_type_checker() {
      delete g_kernel_fresh;
      delete g_bool_true;

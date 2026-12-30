@@ -8,11 +8,14 @@ then evaluated by a lazy abstract machine written in Blood.
 
 ## Which terms it takes
 
-The [patch](../patches/lean-4.33.1.patch) calls the machine in two places.
+The [patch](../patches/lean-4.33.1.patch) calls the machine in three places.
 
 - `is_def_eq_core` compares a closed computation with a Nat literal,
   `Bool.true` or `Bool.false`. This covers `decide +kernel`.
 - `reduce_nat` meets a closed application of a primitive Nat operation.
+- `lazy_delta_reduction` compares such an application with a literal, and a `let`
+  variable occurs in it. Lean would not compute it but unfold the operation, and
+  then ask for a term that counts down from a large number.
 
 A term is closed for this purpose if all its free variables come from `let`. The
 kernel gives them their values, and so does the bridge before translation. The
@@ -33,7 +36,10 @@ subterm at a time.
 - Beta, let, projection and matches on known constructors disappear during
   translation. Small definitions are inlined. A long chain, where each definition
   calls the next one, would appear again in the code of every entry, so a definition
-  inside too many others becomes a call. A local function with several uses is
+  inside too many others becomes a call. If a match or projection reduces a closed
+  term, its components become closed terms too, which are evaluated once for all
+  users. Lean produces long chains of such terms when it unrolls a loop itself. The
+  translation of one term follows them only for a while. A local function with several uses is
   expanded up to 64 times per unit and becomes a closure after that.
 - A recursor becomes a local recursive function over its major premise.
   Lambdas shared by all step functions become extra parameters. A fold with an

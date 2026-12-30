@@ -41,6 +41,22 @@ static std::vector<Val> fixed_arguments(Recursor const & r, std::vector<Val> con
     return fixed;
 }
 
+// Other code can refer to a closed term too, and to the closed parts that it
+// reduces to. So these become closed terms again, which are evaluated once for
+// all. A long chain of such terms is only followed for a while and not again,
+// because the code for each of them would start over with the next one.
+Compiler::Head Compiler::look(Block & b, Val const & v, std::vector<Val> & args) {
+    if (v.bind >= 0 || v.env >= 0 || conversion) return expose(b, v, args, Mode::Peek);
+    if (!inside) patience = spent + 1000;
+    if (spent > patience || m.tedious.count(v.e)) return {Kind::Case, v};
+    unsigned long before = spent;
+    flet<unsigned> deeper(inside, inside + 1);
+    Head h = expose(b, v, args, Mode::Peek);
+    if (h.kind == Kind::Ctor || h.kind == Kind::Prim) for (Val & a : args) a = ground(a, false);
+    else if (h.kind != Kind::Literal && spent > before + 200) m.tedious.insert(v.e);
+    return h;
+}
+
 Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed) {
     while (true) {
         spend();
@@ -82,7 +98,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
         case expr_kind::Lambda: {
             if (args.empty()) return {Kind::Lambda, {-1, e, v.env, v.depth}};
             if (!functions.empty() && !conversion) if (auto f = function(b, v)) return {Kind::Variable, variable(*f)};
-            Val a = args.back();
+            Val a = inside && !conversion ? ground(args.back(), false) : args.back();
             args.pop_back();
             int env = extend(v.env, bind(b, a, binding_body(e)), v.depth);
             v = closure(binding_body(e), env);
@@ -128,7 +144,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
                 continue;
             }
             std::vector<Val> inner;
-            Head h = expose(b, args[args.size() - 1 - r.major], inner, Mode::Peek);
+            Head h = look(b, Val(args[args.size() - 1 - r.major]), inner);
             int rule = -1;
             std::vector<Val> fields;
             if (h.kind == Kind::Ctor && !r.nat && inner.size() == h.info->arity) {
@@ -159,7 +175,7 @@ Compiler::Head Compiler::expose(Block & b, Val v, std::vector<Val> & args, Mode 
             if (!to_proj_idx(proj_idx(e), index)) throw Unsupported();
             v = {-1, e, v.env, v.depth};
             std::vector<Val> inner;
-            Head h = expose(b, sub(proj_expr(e)), inner, Mode::Peek);
+            Head h = look(b, sub(proj_expr(e)), inner);
             if (h.kind == Kind::Ctor && inner.size() == h.info->arity && index < h.info->fields) {
                 if (h.info->induct != proj_sname(e)) throw Unsupported();
                 v = inner[inner.size() - 1 - h.info->params - index];
@@ -325,8 +341,8 @@ void Compiler::tail_head(Block & b, Head h, std::vector<Val> & args) {
         if (!to_proj_idx(proj_idx(h.val.e), index)) throw Unsupported();
         Val whole = closure(proj_expr(h.val.e), h.val.env);
         std::vector<Val> inner;
-        Head t = expose(b, whole, inner, Mode::Peek);
-        if (t.kind == Kind::Case) if (auto f = split(b, t, inner, proj_sname(h.val.e), index)) {
+        Head t = look(b, whole, inner);
+        if (t.kind == Kind::Case && !inner.empty()) if (auto f = split(b, t, inner, proj_sname(h.val.e), index)) {
             args.push_back(inner[inner.size() - 1 - t.info->rec->major]);
             return tail_head(b, {Kind::Variable, *f}, args);
         }

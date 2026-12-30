@@ -297,6 +297,7 @@ struct Machine {
     std::unordered_map<Word, unsigned> anonymous; // address of a closed block, its global
     std::vector<std::pair<Word, Word>> finished; // new blocks of the current translation, like `blocks`
     std::vector<unsigned> parts;     // and globals of the closed blocks that it uses
+    std::unordered_set<expr, ExprHash> tedious; // closed terms with no constructor in sight, see Compiler::look
     static constexpr long first_credit = 1L << 26, first_cast_credit = 1L << 29;
     long credit = first_credit;      // steps that declined runs may still waste
     long cast_credit = first_cast_credit; // steps that runs may spend mostly on comparisons
@@ -343,6 +344,7 @@ struct Machine {
         if (heap.size() < first_heap) heap.resize(first_heap);
         if (stack.size() < first_stack) stack.resize(first_stack);
         memo.resize(0);
+        tedious.clear();
         for (object_ref const & o : fresh) lean_mark_mt(o.raw());
         fresh.clear();
         return release_constants();
@@ -674,13 +676,13 @@ struct Machine {
                     c.kind = Constant_::Definition;
                     c.value = info->to_definition_val().get_value();
                     c.lparams = info->get_lparams();
-                    c.height = info->get_hints().is_regular() ? info->get_hints().get_height() : info->get_hints().is_abbrev() ? ~0u : 0;
+                    c.height = info->get_hints().is_regular() ? info->get_hints().get_height() : ~0u;
                     c.arity = lambdas(c.value);
                     bool abbreviation = info->get_hints().is_abbrev();
                     unsigned budget = abbreviation ? 300 : 40;
                     casts = false;
                     c.inlined = small(c.value, budget, abbreviation);
-                    c.casts = casts;
+                    c.casts = casts || std::count(c.use.begin(), c.use.end(), Constant_::Type);
                 }
             } else if (info->is_constructor()) {
                 constructor_val v = info->to_constructor_val();
@@ -1584,17 +1586,21 @@ static bool same_atom(expr const & a, expr const & b) {
     if (is_nat_lit_ext(a) && is_nat_lit_ext(b)) return get_nat_val(a) == get_nat_val(b);
     return a == b;
 }
-// Numerals and constructors gain nothing from a separate evaluator.
-static bool is_computation(expr const & e) {
+// Numerals and constructors gain nothing from a separate evaluator. A variable
+// with a value counts, because Lean would not compute with it but follow the
+// definitions of Nat.add and others, and then ask for a term that counts down
+// from a large number.
+static bool is_computation(local_ctx const & lctx, expr const & e) {
+    if (is_fvar(e)) return is_let_fvar(lctx, e);
     if (is_app(e)) return !is_constant(get_app_fn(e), *of_nat);
     return (is_constant(e) || is_proj(e) || is_let(e)) && !is_atom(e);
 }
-static bool arithmetic(expr const & e, unsigned nargs) {
+static bool arithmetic(local_ctx const & lctx, expr const & e, unsigned nargs) {
     if (nargs < 1 || nargs > 2) return false;
     expr const & f = get_app_fn(e);
     if (!is_constant(f) || !is_nil(const_levels(f)) || nat_op(const_name(f)) == None) return false;
     if (deadline && processor_time() > deadline) throw exception("trial took too long");
-    return is_computation(app_arg(e)) || (nargs == 2 && is_computation(app_arg(app_fn(e))));
+    return is_computation(lctx, app_arg(e)) || (nargs == 2 && is_computation(lctx, app_arg(app_fn(e))));
 }
 
 // Evaluate a term of type Nat or Bool that has a closed value. In shadow mode

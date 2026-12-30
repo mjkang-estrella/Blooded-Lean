@@ -39,7 +39,7 @@ struct Constant_ {
     int op = None;
     unsigned arity = 0, params = 0, fields = 0, index = 0, universes = 0;
     name induct; // of a constructor or recursor
-    bool inlined = false, casts = false; // a small definition, one with a recursor that has rule K
+    bool inlined = false, casts = false; // a small definition, one that may cast between types it does not know
     unsigned height = 0; // definitions with a larger one unfold first
     expr value;
     names lparams;
@@ -160,16 +160,19 @@ struct Compiler {
     unsigned fuel = 60000, inlines = 1500;
     // In a long chain each definition calls the next one, and code for each would
     // contain all others. So a definition inside too many others is a call. Most
-    // have a height of 32 at most and need no limit. Others count more, and the
-    // height of abbreviations is unknown.
+    // have a height of 32 at most and need no limit. Others count more. The
+    // height of abbreviations is unknown, and a cast that becomes a call loses
+    // its types, so these can nest deeper.
     static unsigned const max_height = 32, max_depth = 64;
-    static unsigned weight(Constant_ const & info) { return info.height > max_height && info.height != ~0u ? 8 : 1; }
+    static unsigned weight(Constant_ const & info) { return info.height <= max_height || info.height == ~0u ? 1 : info.casts ? 2 : 8; }
     static bool too_deep(Val const & v, Constant_ const & info) {
-        return info.height > max_height && !info.casts && v.depth >= (info.height == ~0u ? max_depth + max_height : max_depth);
+        return info.height > max_height && v.depth >= (info.casts || info.height == ~0u ? max_depth + max_height : max_depth);
     }
     unsigned conversion = 0, conversions = 20000; // steps left for this test and for all
     unsigned long spent = 0;
     mutable unsigned walked = 0; // nodes of terms and environments passed by cheap searches
+    unsigned inside = 0;         // closed terms around the one that `look` reduces
+    unsigned long patience = 0;  // value of `spent` at which `look` gives up on them
     // Local functions with several uses. They are expanded until the unit has
     // grown by a number of copies, and become closures after that.
     std::map<std::pair<object *, int>, int> functions;
@@ -282,16 +285,16 @@ struct Compiler {
     }
     // A local definition that only mentions closed terms is closed itself and
     // gets a global. Long list literals consist of such definitions.
-    Val ground(Val const & v) {
-        if (v.bind >= 0 || v.env < 0 || !is_app(v.e) && !is_let(v.e)) return v;
+    Val ground(Val const & v, bool large = true) {
+        if (v.bind >= 0 || v.env < 0 || !is_app(v.e) && !is_let(v.e) && !is_proj(v.e)) return v;
         unsigned budget = 100;
-        if (mentions_open(v.e, 0, v.env, budget)) return v;
+        if (mentions_open(v.e, 0, v.env, budget) || (!budget && !large)) return v;
         if (budget) return {-1, replace(v.e, [&](expr const & t, unsigned offset) {
             if (get_loose_bvar_range(t) <= offset) return some_expr(t);
             if (!is_bvar(t)) return none_expr();
             Val const & w = lookup(v.env, bvar_idx(t).get_small_value() - offset);
             return some_expr(w.bind >= 0 || w.env >= 0 ? *unknown_type : w.e);
-        }), -1};
+        }), -1, v.depth};
         std::vector<expr> values;
         unsigned range = get_loose_bvar_range(v.e);
         int env = v.env;
@@ -303,7 +306,7 @@ struct Compiler {
                 values.push_back(*unknown_type);
             } else values.push_back(w.e);
         }
-        return {-1, instantiate(v.e, values.size(), values.data()), -1};
+        return {-1, instantiate(v.e, values.size(), values.data()), -1, v.depth};
     }
     // Quick answer for terms with a long environment. The types of variables
     // do not count, no value and no conversion test depends on them.
@@ -411,6 +414,8 @@ struct Compiler {
     // Pending arguments are in reverse order.
     // Stores the first closed term that v reduces to in `closed`.
     Head expose(Block & b, Val v, std::vector<Val> & args, Mode mode, std::optional<expr> * closed = nullptr);
+    // The head of the major premise of a match or projection.
+    Head look(Block & b, Val const & v, std::vector<Val> & args);
     // Conversion, see convert.inc.
     Head view(Block & b, Val v, std::vector<Val> & args);
     Offset offset(Block & b, Val v);
