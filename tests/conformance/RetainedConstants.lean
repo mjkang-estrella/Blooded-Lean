@@ -30,9 +30,11 @@ run_cmd do
     match env.addDeclCore 0 1000 (.defnDecl { name := n, levelParams := [], type := fin, value, hints := .regular 1, safety := .safe }) none with
     | .error _ => throw (IO.userError "invalid")
     | .ok env =>
-      match Kernel.whnf env {} (mkNatAdd (mkApp2 (mkConst ``Fin.val) (mkNatLit (2 ^ 64)) (mkConst n)) (mkNatLit 1)) with
-      | .ok (.lit (.natVal r)) => unless r == i + 1 do throw (IO.userError s!"wrong {r}")
-      | _ => throw (IO.userError "error")
+      let e := mkNatAdd (mkApp2 (mkConst ``Fin.val) (mkNatLit (2 ^ 64)) (mkConst n)) (mkNatLit 1)
+      -- With more than one thread, several machines keep the same constant.
+      let tasks := (List.range (i % 2 * 2 + 1)).map fun _ => Task.spawn (prio := .dedicated) fun _ =>
+        (List.range 40).map fun _ => (Kernel.whnf env {} e).toOption
+      for t in tasks do for r in t.get do unless r == some (mkRawNatLit (i + 1)) do throw (IO.userError "wrong value")
   for i in [0:20] do run i
   let before ← resident
   for i in [20:110] do run i

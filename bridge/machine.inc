@@ -127,6 +127,7 @@ struct Idle {
     std::vector<Machine *> machines; // see Machine::retire
     std::vector<std::unique_ptr<Buffers>> buffers; // of other machines
     size_t borrowed = 0;             // machines of earlier checkers in use
+    std::unordered_map<lean_object *, std::atomic<unsigned>> held; // constants, by how many machines
     std::vector<lean_object *> regions; // to free after them
 };
 static Idle & idle = *new Idle(); // threads may still run when the process ends
@@ -242,7 +243,9 @@ struct Machine {
     size_t room[3] = {max_code, max_globals, max_sites}; // see retire
     Word st[state_words];
     std::vector<expr> sources;       // expression behind a pending global
-    std::vector<char> named;         // global is a constant
+    enum Origin : char { Term, Part, Name };
+    std::vector<Origin> origin;      // global is part of a term, part of a constant or a constant
+    Origin inner = Term;             // for new globals
     std::unordered_map<name, unsigned, NameHash> names;
     std::unordered_map<expr, unsigned, ExprHash> terms;
     std::unordered_map<name, Fact, NameHash> facts;
@@ -257,7 +260,11 @@ struct Machine {
     size_t recording = 0, recordings = 0;
     std::vector<object_ref> fresh;   // objects kept since the last checker
     std::vector<unsigned> closed;    // globals of terms since the last checker
-    std::vector<expr> values;        // of constants since the last checker, and their types
+    std::vector<expr> instances;     // of constants since the last checker
+    // Constants without the imported ones: found since the last checker, still
+    // in use elsewhere, and kept only by machines.
+    std::vector<lean_object *> found, live, dead;
+    size_t due = 0;                  // see release_constants
     size_t waiting = 0, constants = 0; // size of the terms and constants that are kept, see weigh
     std::vector<std::pair<expr, Word>> literals;
     std::unordered_multimap<Word, Word> blocks; // hash of a finished block, its address
@@ -309,7 +316,7 @@ struct Machine {
         memo.resize(0);
         for (object_ref const & o : fresh) lean_mark_mt(o.raw());
         fresh.clear();
-        return true;
+        return release_constants();
     }
     // The number of nodes of e, or of its distinct ones if `seen` is given, plus
     // the size of literals. Stops beyond the limit. Objects of imported files and
@@ -320,7 +327,10 @@ struct Machine {
         while (!todo.empty() && n <= limit) {
             expr const & t = *todo.back();
             todo.pop_back();
-            if (seen && (lean_is_persistent(t.raw()) || !seen->insert(t.raw()).second)) continue;
+            if (seen) {
+                int references = lean_internal_get_rc(t.raw()); // with one, there is no other way here
+                if (!references || (std::abs(references) != 1 && !seen->insert(t.raw()).second)) continue;
+            }
             ++n;
             auto visit = [&](std::initializer_list<expr const *> parts) { todo.insert(todo.end(), parts); };
             switch (t.kind()) {
@@ -343,8 +353,6 @@ struct Machine {
     // a limit.
     bool release_terms() {
         std::unordered_set<lean_object *> seen;
-        for (expr const & e : values) if ((constants += weigh(e, max_constants, &seen)) > max_constants) return false;
-        values.clear();
         for (unsigned g : closed) {
             size_t size;
             if (units[g].kind == Pending) size = weigh(sources[g], max_waiting, &seen);
@@ -357,6 +365,39 @@ struct Machine {
             if ((waiting += size) > max_waiting) return false;
         }
         closed.clear();
+        return true;
+    }
+    // Constants usually stay in use, so their size does not matter. Limit those
+    // of environments that are gone. The references to such a constant are those
+    // of the machines. Asking for each of them takes time, so that waits until
+    // enough other work is done.
+    bool release_constants() {
+        std::unordered_set<lean_object *> seen;
+        for (expr const & e : instances) if ((constants += weigh(e, max_constants, &seen)) > max_constants) return false;
+        instances.clear();
+        due += 64 + found.size();
+        live.reserve(live.size() + found.size());
+        dead.reserve(dead.size() + live.size() + found.size()); // no exceptions below
+        size_t before = dead.size(), remaining = 0;
+        {
+            std::lock_guard<std::mutex> guard(idle.lock);
+            for (lean_object * o : found) { ++idle.held[o]; live.push_back(o); }
+            found.clear();
+            if (due < live.size()) return true;
+            for (lean_object * o : live) {
+                int references = std::abs(lean_internal_get_rc(o)); // 0 if nobody counts
+                if (references && static_cast<unsigned>(references) <= idle.held.find(o)->second) dead.push_back(o);
+                else live[remaining++] = o;
+            }
+        }
+        live.resize(remaining);
+        due = 0;
+        for (size_t i = before; i < dead.size(); ++i) {
+            constant_info const info(dead[i], true);
+            constants += weigh(info.get_type(), max_constants, &seen);
+            if (info.has_value(true)) constants += weigh(info.get_value(true), max_constants, &seen);
+            if (constants > max_constants) return false;
+        }
         return true;
     }
     // Start over with another environment.
@@ -383,6 +424,10 @@ struct Machine {
         std::unique_ptr<Buffers> b(new Buffers());
         exchange(*b);
         std::lock_guard<std::mutex> guard(idle.lock);
+        for (auto * list : {&live, &dead}) for (lean_object * o : *list) {
+            auto it = idle.held.find(o);
+            if (!--it->second) idle.held.erase(it);
+        }
         if (idle.buffers.size() < max_idle) idle.buffers.push_back(std::move(b));
     }
     Machine(Machine const &) = delete;
@@ -396,8 +441,8 @@ struct Machine {
         if (g >= (1u << 26)) throw Unsupported();
         glob.insert(glob.end(), {kind, a, b, c});
         sources.push_back(source);
-        named.push_back(constant);
-        if (constant) fresh.push_back(source); else if (kind == Pending) closed.push_back(g);
+        origin.push_back(constant ? Name : inner);
+        if (kind == Pending && origin[g] == Term) closed.push_back(g); else if (kind == Pending || constant) fresh.push_back(source);
         units.emplace_back();
         return g;
     }
@@ -434,8 +479,7 @@ struct Machine {
             fresh.push_back(n);
             if (auto const & info = it->second.info) {
                 fresh.push_back(*info);
-                values.push_back(info->get_type());
-                if (info->has_value(true)) values.push_back(info->get_value(true));
+                if (!lean_is_persistent(info->raw())) found.push_back(info->raw());
             }
         } else confirm(it->second);
         Fact & f = it->second;
@@ -658,7 +702,7 @@ struct Machine {
         known.push_back({ls, instantiate_lparams(c.value, c.lparams, ls)});
         fresh.push_back(ls);
         fresh.push_back(known.back().second);
-        values.push_back(known.back().second);
+        instances.push_back(known.back().second);
         return known.back().second;
     }
     unsigned global(name const & n) {
@@ -1025,6 +1069,7 @@ struct Machine {
         std::vector<Fact *> used;
         Recording recording(*this, used);
         expr e = sources.at(g);
+        flet<Origin> from(inner, origin[g] == Term ? Term : Part);
         unsigned arity = 0;
         Word address = 0;
         size_t before = code.size();
@@ -1033,7 +1078,7 @@ struct Machine {
             struct Charge { Word & work; Compiler & c; ~Charge() { work += steps_per_node * c.spent; } } charge{work, c};
             if (attempt) { c.inlines = c.copies = 0; c.fuel = 400000; }
             try {
-                if (named[g]) {
+                if (origin[g] == Name) {
                     Constant_ const & info = constant(const_name(e));
                     address = info.op != None || info.kind != Constant_::Definition
                         ? c.wrapper(const_name(e), info, arity) : c.compile(info.value, arity);
@@ -1144,7 +1189,7 @@ struct Machine {
         if (is_nat(v)) return some_expr(mk_lit(lean::literal(number(v))));
         if ((v & 7) != 2) return none_expr();
         size_t g = v >> 3;
-        if (glob[4 * g] != Nullary || !named[g]) return none_expr();
+        if (glob[4 * g] != Nullary || origin[g] != Name) return none_expr();
         auto info = env->find(const_name(sources[g]));
         if (!info || length(info->get_lparams()) != 0) return none_expr();
         return some_expr(sources[g]);

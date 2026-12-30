@@ -31,6 +31,8 @@ outrun = {"Trial"}
 same_names = {"SameNames", "InvalidSameNames"}
 # Programs where every part of a term meets the same limit. The machine must stop early.
 refused = {"InvalidRefusedPower"}
+# Programs that translate little, because their declarations share almost everything.
+shared = {"Tables"}
 
 
 def lean(exe, source, mode="original", cache="standard", limit=170):
@@ -58,6 +60,7 @@ def check(source, cache="standard", renamed=False):
                 or bool(used) != (mode != "original" and source.stem not in stuck)
                 or (stats["declined"] and source.stem not in partial)
                 or (stats["declined"] > 8 and source.stem in refused)
+                or (mode != "original" and source.stem in shared and stats["reused"] < 10 * stats["units"])
                 or (mode != "original" and source.stem in outrun and not stats["outrun"])
                 or (mode != "original" and renamed and not (stats["stale"] and stats["reused"]))
                 or any(activity) != (cache == "compact" and mode != "blood")):
