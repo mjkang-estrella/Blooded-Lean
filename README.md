@@ -69,8 +69,11 @@ passes arrays of integers through a C ABI. The machine evaluates the term with
 its own heap, stack and garbage collector. See
 [the machine](docs/reduction.md) for details.
 
+Blood mode also replaces Lean's functions for substitution by [faster ones in
+C++](bridge/replace.hpp).
+
 The source patch is applied to a private copy. The build links the modified
-type checker ahead of the upstream archive. No proof export or separate verifier
+kernel files ahead of the upstream archive. No proof export or separate verifier
 process is involved.
 
 ## Validation and next steps

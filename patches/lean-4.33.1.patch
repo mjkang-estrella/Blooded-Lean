@@ -215,3 +215,154 @@
      delete g_eager_reduce;
      delete g_dont_care;
      delete g_nat_succ;
+--- a/src/kernel/instantiate.cpp
++++ b/src/kernel/instantiate.cpp
+@@ -10,12 +10,14 @@
+ #include "kernel/declaration.h"
+ #include "kernel/kernel_exception.h"
+ #include "kernel/instantiate.h"
++#include "replace.hpp" // Blooded-Lean
+ 
+ namespace lean {
+ expr instantiate(expr const & a, unsigned s, unsigned n, expr const * subst) {
+     if (s >= get_loose_bvar_range(a) || n == 0)
+         return a;
+-    return replace(a, [=](expr const & m, unsigned offset) -> optional<expr> {
++    return blooded::replace(a, blooded::instantiate_rule(s, n, [=](size_t i) { return subst[i].raw(); }),
++        [=](expr const & m, unsigned offset) -> optional<expr> {
+             unsigned s1 = s + offset;
+             if (s1 < s)
+                 return some_expr(m); // overflow, vidx can't be >= max unsigned
+@@ -58,7 +60,8 @@
+         lean_inc(a0);
+         return a0;
+     }
+-    expr r = replace(a, [=](expr const & m, unsigned offset) -> optional<expr> {
++    expr r = blooded::replace(a, blooded::instantiate_rule(0, n, [=](size_t i) { return subst[i]; }),
++        [=](expr const & m, unsigned offset) -> optional<expr> {
+             if (offset >= get_loose_bvar_range(m))
+                 return some_expr(m); // expression m does not contain loose bound variables with idx >= offset
+             if (is_bvar(m)) {
+@@ -99,7 +102,8 @@
+ expr instantiate_rev(expr const & a, unsigned n, expr const * subst) {
+     if (!has_loose_bvars(a))
+         return a;
+-    return replace(a, [=](expr const & m, unsigned offset) -> optional<expr> {
++    return blooded::replace(a, blooded::instantiate_rule(0, n, [=](size_t i) { return subst[n - i - 1].raw(); }),
++        [=](expr const & m, unsigned offset) -> optional<expr> {
+             if (offset >= get_loose_bvar_range(m))
+                 return some_expr(m); // expression m does not contain loose bound variables with idx >= offset
+             if (is_bvar(m)) {
+@@ -123,7 +127,8 @@
+         lean_inc(a0);
+         return a0;
+     }
+-    expr r = replace(a, [=](expr const & m, unsigned offset) -> optional<expr> {
++    expr r = blooded::replace(a, blooded::instantiate_rule(0, n, [=](size_t i) { return subst[n - i - 1]; }),
++        [=](expr const & m, unsigned offset) -> optional<expr> {
+             if (offset >= get_loose_bvar_range(m))
+                 return some_expr(m); // expression m does not contain loose bound variables with idx >= offset
+             if (is_bvar(m)) {
+@@ -232,7 +237,7 @@
+ expr instantiate_lparams(expr const & e, names const & lps, levels const & ls) {
+     if (!has_param_univ(e))
+         return e;
+-    return replace(e, [&](expr const & e) -> optional<expr> {
++    return blooded::replace(e, blooded::Levels{{}, lps, ls}, [&](expr const & e, unsigned) -> optional<expr> {
+             if (!has_param_univ(e))
+                 return some_expr(e);
+             if (is_constant(e)) {
+--- a/src/kernel/abstract.cpp
++++ b/src/kernel/abstract.cpp
+@@ -9,13 +9,15 @@
+ #include <vector>
+ #include "kernel/abstract.h"
+ #include "kernel/replace_fn.h"
++#include "replace.hpp" // Blooded-Lean
+ 
+ namespace lean {
+ expr abstract(expr const & e, unsigned n, expr const * subst) {
+     lean_assert(std::all_of(subst, subst+n, [](expr const & e) { return !has_loose_bvars(e) && is_fvar(e); }));
+     if (!has_fvar(e))
+         return e;
+-    return replace(e, [=](expr const & m, unsigned offset) -> optional<expr> {
++    return blooded::replace(e, blooded::abstract_rule(n, false, [=](size_t i) { return subst[i].raw(); }),
++        [=](expr const & m, unsigned offset) -> optional<expr> {
+             if (!has_fvar(m))
+                 return some_expr(m); // expression m does not contain free variables
+             if (is_fvar(m)) {
+@@ -43,7 +45,8 @@
+         lean_inc(e0);
+         return e0;
+     }
+-    expr r = replace(e, [=](expr const & m, unsigned offset) -> optional<expr> {
++    expr r = blooded::replace(e, blooded::abstract_rule(n, true, [=](size_t i) { return lean_array_get_core(subst, i); }),
++        [=](expr const & m, unsigned offset) -> optional<expr> {
+             if (!has_fvar(m) && !has_mvar(m))
+                 return some_expr(m); // expression m does not contain free/meta variables
+             bool fv = is_fvar(m);
+--- a/src/kernel/replace_fn.cpp
++++ b/src/kernel/replace_fn.cpp
+@@ -10,6 +10,7 @@
+ #include <unordered_map>
+ #include "kernel/replace_fn.h"
+ #include "util/alloc.h"
++#include "replace.hpp" // Blooded-Lean
+ 
+ namespace lean {
+ 
+@@ -149,7 +150,7 @@
+ };
+ 
+ extern "C" LEAN_EXPORT obj_res lean_replace_expr(b_obj_arg f, b_obj_arg e) {
+-    expr r = replace_fn(f)(TO_REF(expr, e));
++    expr r = blooded::choose(TO_REF(expr, e), blooded::Closure{f}, [&] { return replace_fn(f)(TO_REF(expr, e)); });
+     return r.steal();
+ }
+ }
+--- a/src/kernel/expr_eq_fn.cpp
++++ b/src/kernel/expr_eq_fn.cpp
+@@ -12,6 +12,7 @@
+ #include "kernel/expr.h"
+ #include "kernel/expr_sets.h"
+ #include "util/alloc.h"
++#include "replace.hpp" // Blooded-Lean
+ 
+ namespace lean {
+ /**
+@@ -22,23 +23,15 @@
+ */
+ template<bool CompareBinderInfo>
+ class expr_eq_fn {
+-    struct key_hasher {
+-        std::size_t operator()(std::pair<lean_object *, lean_object *> const & p) const {
+-            return hash((size_t)p.first >> 3, (size_t)p.second >> 3);
+-        }
+-    };
+-    typedef lean::unordered_set<std::pair<lean_object *, lean_object *>, key_hasher> cache;
+-    cache * m_cache = nullptr;
++    blooded::Seen m_cache;
+     size_t m_counter = 0;
+     bool check_cache(expr const & a, expr const & b) {
+         if (!is_shared(a) || !is_shared(b))
+             return false;
+-        if (!m_cache)
+-            m_cache = new cache();
+-        std::pair<lean_object *, lean_object *> key(a.raw(), b.raw());
+-        if (m_cache->find(key) != m_cache->end())
++        uint64_t other = reinterpret_cast<uintptr_t>(b.raw());
++        if (m_cache.find(a.raw(), other))
+             return true;
+-        m_cache->insert(key);
++        m_cache.insert(a.raw(), other, nullptr);
+         return false;
+     }
+     bool apply(expr const & a, expr const & b, bool root = false) {
+@@ -114,7 +107,6 @@
+ public:
+     expr_eq_fn() {}
+     ~expr_eq_fn() {
+-        if (m_cache) delete m_cache;
+         if (m_counter > 0) add_heartbeats(m_counter);
+     }
+     bool operator()(expr const & a, expr const & b) { return apply(a, b, true); }

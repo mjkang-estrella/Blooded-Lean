@@ -10,6 +10,11 @@ In `shadow` mode the machine only observes. Each of its results is compared with
 Lean's normal form, a disagreement is reported and counted, and the kernel goes on
 as if the machine did not exist. The default mode `original` never starts it.
 
+The [substitutions in C++](../bridge/replace.hpp) follow the same modes. In `blood`
+mode the kernel and the elaborator rely on them. In `shadow` mode every result is
+compared with Lean's, including names and binder kinds, and a difference aborts
+the process. The table for comparing terms is in use in all modes.
+
 ## Why results should agree
 
 The machine computes the value of a closed term by the reduction rules of the
@@ -105,6 +110,8 @@ to repeated work under resource limits.
   [tests/fuzz_long.py](../tests/fuzz_long.py) does the same for arithmetic on
   numbers of up to 80,000 bits. [tests/fuzz_names.py](../tests/fuzz_names.py)
   walks through environments that define the same names in different ways.
+- `tests/conformance/Substitution.lean` compares substitutions on random terms
+  with definitions in Lean, and their heartbeats with official Lean.
 - [scripts/fault-test.sh](../scripts/fault-test.sh) links a substitute that
   calls every proposition true. Shadow mode must report it and reject the proof.
   With an injected trap, blood mode must fall back and reject.

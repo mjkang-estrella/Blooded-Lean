@@ -107,6 +107,16 @@ table knows. A hit always requires equal function and arguments. Call sites that
 rarely hit pause, cheap calls are not recorded, and entries without hits are
 dropped first when memory grows.
 
+## Terms outside of the machine
+
+Lean's own type checking spends much of its time on substitutions: it instantiates
+bound variables, universe parameters and abstracts free variables. Lean's functions
+allocate a hash table node for every shared subterm they meet. In `blood` mode
+[replacements in C++](../bridge/replace.hpp) skip closed subterms before any
+lookup, remember results in a flat table and build the same terms with the same
+sharing. The elaborator calls the same functions, so it profits too. The flat
+table also serves Lean's structural comparison of terms, in all modes.
+
 ## Limits
 
 A run returns to C++ after at most 65,536 instructions to check for
