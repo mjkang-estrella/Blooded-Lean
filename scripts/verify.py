@@ -33,8 +33,8 @@ OPERATIONS = ["Nat." + x for x in "add sub mul div mod gcd pow log2 beq ble land
 MODULE = "BloodedVerdict"
 
 
-def run(*steps):
-    """Run programs at the same time and stop all when one fails.
+def run(steps, memory=None):
+    """Run programs at the same time and stop all when one fails or uses more than `memory` GiB.
 
     A step is (name, command, log, environment, file for the output or None).
     """
@@ -46,8 +46,15 @@ def run(*steps):
                 child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink, stderr=err, env=env)
             children[child.pid] = child, name, command, log
         while children:
-            pid, status, usage = os.wait4(-1, 0)
-            if pid not in children:  # a child that this process had before it became Python
+            pid, status, usage = os.wait4(-1, os.WNOHANG if memory else 0)
+            if not pid:
+                for child, name, _, log in children.values():
+                    pages = int(pathlib.Path(f"/proc/{child.pid}/statm").read_text().split()[1])
+                    if pages * resource.getpagesize() > memory << 30:
+                        fail(log, f"NOT VERIFIED: {name} needs more than {memory} GiB. "
+                                  "Allow more with --memory or use fewer threads with --jobs.")
+                time.sleep(0.05)
+            if pid not in children:  # also a child that this process had before it became Python
                 continue
             child, name, command, log = children.pop(pid)
             child.returncode = os.waitstatus_to_exitcode(status)
@@ -114,6 +121,9 @@ def main():
     parser.add_argument("--lean", type=pathlib.Path, default=BUILD / "blooded-lean", help="compiler for the proof")
     parser.add_argument("--jobs", type=int, default=8,
                         help="threads of a checker; 0 leaves out the option (default: %(default)s)")
+    parser.add_argument("--memory", type=int, metavar="GIB",
+                        default=max(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 31, 1),
+                        help="limit for each checker, 0 for none, by default half of the memory (here %(default)s)")
     parser.add_argument("--together", action="store_true",
                         help="run the checkers at the same time, which needs the memory of both")
     parser.add_argument("--no-sandbox", action="store_true", help="compile both files with all rights of this process")
@@ -166,8 +176,8 @@ def main():
             exporters.append((f"export the {side}",
                               [*cage, exporter, MODULE, "--", *OPERATIONS, args.theorem],
                               log, base | {"LEAN_PATH": f"{folder}:{path}"}, work / f"{side}.export"))
-        run(*compilers)
-        run(*exporters)
+        run(compilers)
+        run(exporters)
         # The proof had its file open and might still write to it. Everything below reads a copy.
         files = work / "statement.ndjson", work / "proof.ndjson"
         for file in files:
@@ -178,7 +188,7 @@ def main():
         jobs = [f"--jobs={args.jobs}"] if args.jobs else []
         steps = [(c.name, [c, "--compare", *jobs, "--", *files], work / f"{c.name}.log", base, None) for c in checkers]
         for group in [steps] if args.together else [[step] for step in steps]:
-            run(*group)
+            run(group, args.memory)
         for checker in checkers:
             log = work / f"{checker.name}.log"
             # The checkers name every axiom and everything with `sorry` that the proof supplies.

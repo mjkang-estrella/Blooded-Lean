@@ -112,8 +112,9 @@ model and run no compiled code. `native_decide` is refused.
 theorem. Both checkers document that the verdict does not depend on it. `--jobs 0` leaves
 the option out. con-leche then uses all processors and more memory, con-ron at most 16.
 Proofs with large computations can need much memory, see
-[measurements](measurements.md#final-verdict). A smaller number of threads needs less. The
-checkers run one after the other unless you pass `--together`.
+[measurements](measurements.md#final-verdict). The script stops a checker that uses more
+than half of the memory of the computer, or the limit in `--memory`. Fewer threads need
+less. The checkers run one after the other unless you pass `--together`.
 
 [verify-test.sh](../scripts/verify-test.sh) covers proofs that must be refused: another
 statement, a redefined name, `sorry`, additional axioms, `native_decide`, a false theorem
