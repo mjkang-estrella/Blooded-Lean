@@ -6,22 +6,25 @@
 STATEMENT.lean declares THEOREM with `sorry` and is compiled by official Lean.
 PROOF.lean is compiled by the fast build. Both are exported with all that THEOREM
 needs, down to the axioms, and the checkers compare the two files from scratch:
-the proof must hold, use no axioms but Lean's three, and prove that statement.
-Nothing that the fast build decided is taken for granted.
+the proof must hold, use no axioms but Lean's own, and prove that statement.
+Every other word of the statement must keep its meaning: the proof may supply proofs
+that are missing in STATEMENT.lean, but no definitions.
 
-A Lean file can run any program while it is compiled. PROOF.lean is therefore compiled
-and exported by bubblewrap (bwrap) without network and with write access to nothing
-but a folder of its own.
+A Lean file can run any program while it is compiled. Both files are therefore compiled
+and exported by bubblewrap (bwrap). It shows them the system in /usr, the programs, the
+imports and a folder of their own, and no network.
 
-Set LEAN_PATH for the imports of both files. Run scripts/checkers.sh once before.
+Set LEAN_PATH for the imports of both files. Nobody checks that the definitions in these
+.olean files are those of a source text, so build them with official Lean from sources
+that you trust. Run scripts/checkers.sh once before.
 """
-import argparse, os, pathlib, re, resource, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, pathlib, re, resource, shutil, signal, subprocess, sys, tempfile, textwrap, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / ".build"
 CHECKERS = BUILD / "checkers"
 LEAN_HOME = pathlib.Path(os.environ.get("LEAN_HOME") or
-                         pathlib.Path.home() / ".elan/toolchains/leanprover--lean4---v4.33.1")
+                         pathlib.Path.home() / ".elan/toolchains/leanprover--lean4---v4.33.1").absolute()
 # The checkers accept a fast operation on numbers only next to the others.
 OPERATIONS = ["Nat." + x for x in "add sub mul div mod gcd pow log2 beq ble land lor xor shiftLeft shiftRight".split()]
 
@@ -30,9 +33,13 @@ def run(what, command, log, env, out=None):
     start = time.monotonic()
     with open(log, "wb") as err, open(out or os.devnull, "wb") as sink:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink if out else err, stderr=err, env=env)
-        _, status, usage = os.wait4(child.pid, 0)
-    code = os.waitstatus_to_exitcode(status)
-    child.returncode = code
+        try:
+            _, status, usage = os.wait4(child.pid, 0)
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+    code = child.returncode = os.waitstatus_to_exitcode(status)
     # bwrap does not report what its child used.
     cost = "" if command[0] == "bwrap" else \
         f"{usage.ru_utime + usage.ru_stime:9.1f} s CPU {usage.ru_maxrss / 2**20:6.1f} GiB"
@@ -42,8 +49,37 @@ def run(what, command, log, env, out=None):
 
 def fail(log, message):
     # Messages of the proof must not look like messages of this script.
-    lines = pathlib.Path(log).read_text(errors="replace").splitlines()[-12:]
-    sys.exit("".join("| " + "".join(c if c.isprintable() else "?" for c in x) + "\n" for x in lines) + message)
+    width = max(shutil.get_terminal_size().columns - 2, 20) if sys.stderr.isatty() else 4000
+    for line in log.read_text(errors="replace").splitlines()[-12:]:
+        line = "".join(c if c.isprintable() else "?" for c in line)
+        print("\n".join("| " + part for part in textwrap.wrap(line[:4000], width) or [""]), file=sys.stderr)
+    sys.exit(message)
+
+
+def changed_opaque(statement, proof):
+    """Name an opaque constant of the statement that the proof may have changed.
+
+    The checkers compare everything but the values of opaque constants. The exporter writes
+    the operations and what the type of THEOREM needs first, so both files begin with the
+    same bytes. What stands there is the same in both.
+    """
+    text = statement.read_bytes()
+    same = 0
+    with open(proof, "rb") as file:
+        while block := file.read(1 << 20):
+            other = text[same:same + len(block)]
+            if block != other:
+                same += next((i for i, (a, b) in enumerate(zip(block, other)) if a != b), len(other))
+                break
+            same += len(block)
+    line = re.compile(rb'^\{"opaque":.*', re.M).search(text, text.rfind(b"\n", 0, same) + 1)
+    parts, index = [], line and json.loads(line[0])["opaque"]["name"]
+    while index:
+        kind, value = next((k, v) for k, v in json.loads(
+            re.search(rb'^\{"in":%d,.*' % index, text, re.M)[0]).items() if k != "in")
+        parts.append(str(value["str" if kind == "str" else "i"]))
+        index = value["pre"]
+    return ".".join(reversed(parts))
 
 
 def main():
@@ -54,8 +90,8 @@ def main():
     parser.add_argument("--checkers", default="con-leche,con-ron", help="default: %(default)s")
     parser.add_argument("--lean", type=pathlib.Path, default=BUILD / "blooded-lean", help="compiler for the proof")
     parser.add_argument("--jobs", type=int, default=8,
-                        help="threads of a checker; 0 leaves out the option and takes all (default: %(default)s)")
-    parser.add_argument("--no-sandbox", action="store_true", help="compile the proof with all rights of this process")
+                        help="threads of a checker; 0 leaves out the option (default: %(default)s)")
+    parser.add_argument("--no-sandbox", action="store_true", help="compile both files with all rights of this process")
     parser.add_argument("--keep", action="store_true", help="keep the exports and logs")
     args = parser.parse_args()
 
@@ -64,53 +100,70 @@ def main():
     for tool in [exporter, args.lean, *checkers]:
         if not tool.is_file():
             sys.exit(f"{tool} is missing. Run scripts/bootstrap.sh and scripts/checkers.sh.")
+    for source in args.statement, args.proof:
+        if not source.is_file():
+            sys.exit(f"{source} is missing.")
     if not args.no_sandbox and not shutil.which("bwrap"):
-        sys.exit("bwrap is missing. Install bubblewrap, or trust the proof file and use --no-sandbox.")
+        sys.exit("bwrap is missing. Install bubblewrap, or trust both files and use --no-sandbox.")
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+    for number in signal.SIGTERM, signal.SIGHUP:
+        signal.signal(number, lambda n, _: sys.exit(128 + n))
 
     (BUILD / "verify").mkdir(parents=True, exist_ok=True)
     work = pathlib.Path(tempfile.mkdtemp(dir=BUILD / "verify"))
-    base = {k: v for k, v in os.environ.items() if not k.startswith("BLOODED_")}
-    base["PATH"] = f"{LEAN_HOME / 'bin'}:{base.get('PATH', os.defpath)}"  # the exporter calls `lean`
-    imports = [str(LEAN_HOME / "lib/lean")] + [p for p in os.environ.get("LEAN_PATH", "").split(":") if p]
+    imports = [LEAN_HOME / "lib/lean",
+               *(pathlib.Path(p).absolute() for p in os.environ.get("LEAN_PATH", "").split(":") if p)]
+    path = ":".join(dict.fromkeys(map(str, imports)))
+    # The exporter calls `lean`.
+    base = {"PATH": f"{LEAN_HOME / 'bin'}:/usr/bin:/bin", "LANG": "C.UTF-8", "BLOODED_KERNEL": "blood"}
     try:
         for source, module, lean in [(args.statement, "BloodedStatement", LEAN_HOME / "bin/lean"),
-                                     (args.proof, "BloodedProof", args.lean)]:
-            # The two folders are never on one path, so neither file can refer to the other.
+                                     (args.proof, "BloodedProof", args.lean.absolute())]:
             folder = work / module
             folder.mkdir()
             shutil.copy(source, folder / f"{module}.lean")
             cage = []
-            if source == args.proof and not args.no_sandbox:
-                cage = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", folder, folder,
-                        "--unshare-all", "--die-with-parent", "--new-session", "--"]
-            env = base | {"LEAN_PATH": ":".join(dict.fromkeys(imports)), "BLOODED_KERNEL": "blood"}
+            if not args.no_sandbox:
+                cage = ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+                for seen in [LEAN_HOME, lean, exporter, *filter(pathlib.Path.is_dir, imports)]:
+                    cage += ["--ro-bind", seen.resolve(), seen]
+                cage += ["--bind", folder, folder, "--chdir", folder,
+                         "--unshare-all", "--die-with-parent", "--new-session", "--"]
             log = work / f"{module}.log"
             if run(f"compile {source.name[:24]}", [*cage, lean, "-R", folder, "-o", folder / f"{module}.olean",
-                                                   folder / f"{module}.lean"], log, env):
+                                                   folder / f"{module}.lean"], log, base | {"LEAN_PATH": path}):
                 fail(log, f"{source} does not compile")
-            env["LEAN_PATH"] += f":{folder}"
-            if run("export", [*cage, exporter, module, "--", *OPERATIONS, args.theorem], log, env, work / f"{module}.ndjson"):
+            if run("export", [*cage, exporter, module, "--", *OPERATIONS, args.theorem], log,
+                   base | {"LEAN_PATH": f"{folder}:{path}"}, work / f"{module}.ndjson"):
                 fail(log, f"Cannot export {args.theorem} from {source}")
+        files = work / "BloodedStatement.ndjson", work / "BloodedProof.ndjson"
         for checker in checkers:
             log = work / f"{checker.name}.log"
             # The main theorems of the checkers speak of the arguments `--compare -- STATEMENT PROOF`.
             # The number of threads is not among them. It has no influence on the verdict.
             jobs = [f"--jobs={args.jobs}"] if args.jobs else []
-            code = run(checker.name, [checker, "--compare", *jobs, "--", work / "BloodedStatement.ndjson",
-                                      work / "BloodedProof.ndjson"], log, base)
-            text = log.read_text(errors="replace")
-            if code:
+            if run(checker.name, [checker, "--compare", *jobs, "--", *files], log, base):
                 fail(log, f"{checker.name}: NOT VERIFIED")
-            if not re.search(rf"^{re.escape(checker.name)}: theorem {re.escape(args.theorem)} justified by the solution$", text, re.M):
-                fail(log, f"{checker.name}: {args.theorem} is not a theorem with `sorry` in {args.statement}")
-        print(f"VERIFIED {args.theorem} by {' and '.join(c.name for c in checkers)}")
+            # The checkers name everything that the statement leaves open and the proof supplies.
+            supplied = re.findall(rf"^{re.escape(checker.name)}: (\S+) (.*) justified by the solution$",
+                                  log.read_text(errors="replace"), re.M)
+            if ("theorem", args.theorem) not in supplied:
+                fail(log, f"{args.statement} has no theorem {args.theorem} with `sorry`. Is the name spelled like that?")
+            if terms := [f"{kind} {name}" for kind, name in supplied if kind != "theorem"]:
+                fail(log, f"{args.statement} leaves open what this means: {', '.join(terms)}")
+        if name := changed_opaque(*files):
+            sys.exit(f"The proof may give the opaque constant {name} another value than {args.statement}")
     finally:
         if args.keep:
             print(f"Files in {work}")
         else:
+            # The proof may have taken away the right to delete its files.
+            subprocess.run(["chmod", "-R", "u+rwX", work])
             shutil.rmtree(work)
+    print(f"VERIFIED {args.theorem} by {' and '.join(c.name for c in checkers)}")
 
 
 if __name__ == "__main__":

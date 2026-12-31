@@ -56,9 +56,14 @@ scripts/verify.py STATEMENT.lean PROOF.lean THEOREM
 `STATEMENT.lean` declares the theorem with `sorry`. The script compiles the proof
 with the fast build, exports it with everything it needs and hands both to con-leche
 and con-ron, the checkers in the official Lean 4.37 release. They check all of it
-again, Mathlib included, accept no axioms but Lean's three and compare the theorem
-with your statement. The script needs bubblewrap (`bwrap`). Both checkers come with a soundness proof in Lean, so the verdict does
-not depend on any code of this repository. See [trust](docs/trust.md#final-verdict).
+again, Mathlib included, and compare the theorem with your statement. The proof may
+use Lean's axioms only and must leave the definitions in the statement as they are.
+It runs in a sandbox, which needs bubblewrap (`bwrap`).
+
+Both checkers come with a soundness proof in Lean. The verdict does not depend on
+the fast build. It does depend on the statement, on the `.olean` files with the
+definitions it uses, and on this short script. See
+[trust](docs/trust.md#final-verdict) for the whole list.
 
 ### Optional memory saving
 
