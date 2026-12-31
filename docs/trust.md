@@ -116,6 +116,9 @@ Proofs with large computations can need much memory, see
 than half of the memory of the computer, or the limit in `--memory`. Fewer threads need
 less. The checkers run one after the other unless you pass `--together`.
 
+A checker that was stopped has not refused the proof. If only con-ron gives no answer, the
+verdict of con-leche is worth the same as far as the proofs go: `--checkers con-leche`.
+
 [verify-test.sh](../scripts/verify-test.sh) covers proofs that must be refused: another
 statement, a redefined name, `sorry`, additional axioms, `native_decide`, a false theorem
 that never passed a kernel, and a value for each kind of open constant. It also checks

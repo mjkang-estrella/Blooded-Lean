@@ -153,6 +153,44 @@ Audits of six builds, `857dca9`, `a45290d`, `7830bae`, `20804ed`, `19212be` and
 the three expected axioms. The compact cache no longer saves memory here, because
 Lean's own reduction, which filled the caches, has little left to do.
 
+## Final verdict
+
+[verify.py](../scripts/verify.py) ran on all [141 proofs](#verified-proofs), with a
+statement file for each and eight threads per checker.
+[The results](../benchmarks/results/2026-12-30-final-verdict.jsonl) contain the time of
+every step. Up to three proofs ran next to each other and next to other work.
+
+| | con-leche | con-ron |
+| --- | ---: | ---: |
+| Accepted | 141 | 138 |
+| Refused | 0 | 0 |
+| No answer | 0 | 3 |
+| Median time, s | 7.7 | 6.5 |
+| Nine of ten proofs finished within, s | 85 | 90 |
+| Longest accepted proof, s | 241 | 1,041 |
+| Median peak RSS, GiB | 0.8 | 0.6 |
+| Largest peak RSS of an accepted proof, GiB | 82 | 57 |
+
+con-ron gave no answer for three proofs that con-leche accepted in 28, 159 and 238 s. It
+used 80 GiB until the kernel ended it, did not finish in 62 minutes, and had only nine
+minutes before a time limit. `--checkers con-leche` leaves it out.
+
+The median time from the start to the verdict of both checkers:
+
+| Proofs | Official Lean alone | Final verdict |
+| --- | ---: | ---: |
+| 120 that official Lean finishes in 300 s | 21 s | 36 s (119 proofs) |
+| 21 that it does not | more than 300 s | 319 s (19 proofs) |
+
+The two columns do not do the same work. The checkers also check the imported theorems
+again that a proof needs, and compare it with the statement. Official Lean ran with two
+threads and four proofs at a time. Where official Lean is quick, the final verdict saves
+no time. Use it once at the end, and the fast build alone until then.
+
+A038098 with its 28,544 declarations took 320 s with `--together`: 67 s to compile, 9 s to
+export, 217 s in con-leche and 243 s in con-ron, with up to 17.6 GiB each. Official Lean
+needs 1,688 s for the file without the imports.
+
 ## Compare separate builds
 
 Save the unmodified build at revision `1459aa2` as `.build/baseline-1459aa2`.
