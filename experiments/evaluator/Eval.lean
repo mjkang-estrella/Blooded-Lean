@@ -54,7 +54,8 @@ def trueI : CtorInfo := ⟨``Bool.true, ``Bool, 1, 0, 0⟩
 def falseI : CtorInfo := ⟨``Bool.false, ``Bool, 0, 0, 0⟩
 def boolV (b : Bool) : Val := if b then .ctor trueI [] else .ctor falseI []
 
-/-- No result gets more bits than this. GMP ends the program when there is no memory. -/
+/-- Shifts and powers with more bits than about this give no result. GMP ends the program when
+there is no memory. The other operations have no limit. -/
 def maxBits : Nat := 1073741824
 
 def op : Op → Nat → Nat → Val

@@ -16,9 +16,12 @@ theorem eval_nat (hE : Std E) (hc : Cd E c t) (ht : Closed t) (h : eval n c [] [
 ```
 
 If the code `c` stands for the closed term `t` and the evaluator returns the number `k`,
-then `t` reduces to `k`. `eval_const` says the same for constructors such as `true`. The
-proof has no `sorry` and uses the axioms `propext` and `Quot.sound`. The evaluator may
-give up at any time, so there is no claim that it finds a result.
+then `t` reduces to `k`. `Std E` says that `Bool` and `Nat` have the usual constructors
+in the environment `E`. Like the kernel, `Red` takes the operations on `Nat` by their
+names, so the result means something only if these names have Lean's definitions.
+`eval_const` says the same for constructors such as `true`. The proof has no `sorry` and
+uses the axioms `propext` and `Quot.sound`. The evaluator may give up at any time, so
+there is no claim that it finds a result.
 
 To know what the theorem says, read `Spec.lean` and the definitions of `Rep`, `Reps`,
 `Cd`, `HeadOk` and `RuleOk` in `Sound.lean`. `Cd E c t` allows code that always gives up
@@ -40,4 +43,5 @@ connection to a kernel. Verified kernels exist by now, see
 for a faster evaluator.
 
 `./check.sh` checks the proof with official Lean. `./check.sh MODULE` also runs the
-evaluator on the theorems by `decide +kernel` of a compiled module.
+evaluator on the theorems by `decide +kernel` of a compiled module, and
+`./check.sh MODULE NAME` on those that belong to the declaration `NAME`.

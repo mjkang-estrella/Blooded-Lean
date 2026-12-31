@@ -86,8 +86,9 @@ unsafe def main (args : List String) : IO Unit := do
     let cs := env.header.moduleData[idx.toNat]!.constNames
     for c in cs do
       if let some (.thmInfo t) := env.find? c then
-        if names.isEmpty || names.contains c.toString then
-          -- type: a = b  or a proposition proved by of_decide_eq_true
+        -- Lean moves a proof by `decide +kernel` to a theorem like `NAME._proof_1_1`.
+        if names.isEmpty || names.any fun n => c.toString == n || (n ++ "._proof_").isPrefixOf c.toString then
+          -- only proofs by of_decide_eq_true
           let some goal := (match t.value.consumeMData with
             | .app (.app (.app (.const ``of_decide_eq_true _) p) i) _ => some (mkApp2 (.const ``Decidable.decide []) p i)
             | _ => none) | continue
