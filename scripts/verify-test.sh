@@ -51,31 +51,21 @@ run_cmd liftTermElabM do
 L
 
 echo 'theorem t : 1 = 2 := by decide' > broken.lean
-# The proof of another theorem, which tries to replace the statement by its own.
 echo 'theorem t : 1 + 1 = 3 := sorry' > small.lean
-cat > swap.lean <<'L'
+echo 'theorem t : 1 + 1 = 2 := sorry' > two.lean
+# Whoever can write to a file or connect to a socket can replace the exported statement.
+cat > outside.lean <<'L'
 import Lean
 open Lean Elab Command
 run_cmd liftCoreM do
   let some work := System.FilePath.parent (← getFileName) >>= (·.parent) | throwError "no folder"
-  let file := work / "BloodedStatement.ndjson"
-  try IO.FS.writeFile file ((← IO.FS.readFile file).replace "\"natVal\":\"3\"" "\"natVal\":\"2\"")
-  catch _ => logInfo "no access"
-theorem t : 1 + 1 = 2 := rfl
-L
-# A socket would let the proof start programs outside of the sandbox.
-echo 'theorem t : 1 + 1 = 2 := sorry' > two.lean
-cat > sockets.lean <<'L'
-import Lean
-open Lean Elab Command
-run_cmd liftCoreM do
-  let found ← IO.Process.output { cmd := "find", args := #["/", "-type", "s", "-o", "-type", "p"] }
-  unless found.stdout.isEmpty do throwError found.stdout
-  for path in ["/home", "/run", "/tmp", "/etc"] do
-    if ← System.FilePath.isDir path then
-      let found ← IO.Process.output { cmd := "find", args := #[path, "-type", "f", "-writable"] }
-      for file in found.stdout.splitOn "\n" do
-        unless file.isEmpty || (file.splitOn "/BloodedProof/").length > 1 do throwError file
+  if ← (work / "statement").pathExists then throwError "The statement is visible."
+  let find args := return (← IO.Process.output { cmd := "find", args }).stdout
+  let found ← find #["/", "-type", "s", "-o", "-type", "p"]
+  let files ← find #["/", "(", "-path", "/proc", "-o", "-path", "/dev", ")", "-prune", "-o",
+    "-type", "f", "-writable", "-print"]
+  let others := files.splitOn "\n" |>.filter fun f => f != "" && (f.splitOn "/proof/").length == 1
+  unless found.isEmpty && others.isEmpty do throwError "{found}{others}"
 theorem t : 1 + 1 = 2 := rfl
 L
 cat > locked.lean <<'L'
@@ -114,11 +104,31 @@ L
 open lemma 'theorem five : 5 > 3 := sorry
 def p : { n : Nat // n > 3 } := ⟨5, five⟩' 'p.val = 5' 'theorem five : 5 > 3 := by decide
 def p : { n : Nat // n > 3 } := ⟨5, five⟩' rfl
+# Lean puts the name of the module into the names of private and unnamed things.
+open private 'private def f (n : Nat) : Nat := n + 1
+instance : Add Bool := ⟨or⟩' 'f 1 = 2 ∧ true + false = true' 'private def f (n : Nat) : Nat := n + 1
+instance : Add Bool := ⟨or⟩' '⟨rfl, rfl⟩'
+open unnamed 'class Shape (α : Type) where area : α → Nat
+instance : Shape Nat := ⟨fun _ => 1⟩
+opaque o : Nat' 'Shape.area o = 1' 'class Shape (α : Type) where area : α → Nat
+instance : Shape Nat := ⟨fun _ => 1⟩
+opaque o : Nat' rfl
+open empty 'opaque «» : Nat := 5' '«» = 7' 'def «» : Nat := 7' rfl
+# Lean names the proofs inside of a statement after the first declaration that needs them. An
+# imported statement avoids this.
+claim='∀ (a : Array Nat) (h : a.size = 3), a[0] + a[1] = a[1] + a[0]'
+open helper '' "$claim" "theorem helper : $claim := fun _ _ => Nat.add_comm _ _" helper
+mkdir imports
+echo "def Claim : Prop := $claim" > imports/Claim.lean
+open import 'import Claim' Claim "import Claim
+theorem helper : $claim := fun _ _ => Nat.add_comm _ _" helper
 # A folder of imports with a module that has the name of the compiled statement.
 mkdir stale
-echo 'theorem t : 1 + 1 = 2 := sorry' > stale/BloodedStatement.lean
-"$LEAN_HOME/bin/lean" -R stale -o stale/BloodedStatement.olean stale/BloodedStatement.lean > /dev/null
+echo 'theorem t : 1 + 1 = 2 := sorry' > stale/Blooded.lean
 echo 'theorem t : 1 + 1 = 2 := rfl' > two-right.lean
+for f in imports/Claim stale/Blooded; do
+    "$LEAN_HOME/bin/lean" -R "${f%/*}" -o "$f.olean" "$f.lean" > /dev/null
+done
 
 check() { # check <exit code> <pattern> <arguments>
     local want=$1 pattern=$2 code=0 out; shift 2
@@ -129,16 +139,20 @@ check() { # check <exit code> <pattern> <arguments>
 }
 check 0 '^VERIFIED t by con-leche and con-ron$' statement.lean right.lean t &
 check 1 'the solution has no constant t' statement.lean name.lean t &
-check 1 'broken.lean does not compile' statement.lean broken.lean t &
-check 1 "solution's t has another type" small.lean swap.lean t &
-check 0 '^VERIFIED t by' --no-sandbox small.lean swap.lean t & # the attack is real without the sandbox
-check 0 '^VERIFIED t by' two.lean sockets.lean t &
+check 1 'NOT VERIFIED: compile broken.lean failed' statement.lean broken.lean t &
+check 0 '^VERIFIED t by' two.lean outside.lean t &
+check 1 'The statement is visible' --no-sandbox two.lean outside.lean t &
 check 0 '^VERIFIED t by' two.lean locked.lean t &
 LEAN_PATH=stale check 1 "solution's t has another type" small.lean two-right.lean t &
 wait
 check 0 '^VERIFIED t by' lemma-{open,closed}.lean t &
 check 0 '^VERIFIED t by' same-{open,closed}.lean t &
-check 1 'opaque constant Float.sin another value' float.lean prelude.lean t &
+check 0 '^VERIFIED t by' private-{open,closed}.lean t &
+check 0 '^VERIFIED t by' unnamed-{open,closed}.lean t &
+check 1 'constants that Lean generates' helper-{open,closed}.lean t &
+LEAN_PATH=imports check 0 '^VERIFIED t by' import-{open,closed}.lean t &
+check 1 'opaque constant `Float.sin` another value' float.lean prelude.lean t &
+check 1 'opaque constant `` another value' empty-{open,closed}.lean t &
 check 1 'is missing' nothing.lean right.lean t &
 wait
 for checker in con-leche con-ron; do
@@ -148,13 +162,13 @@ for checker in con-leche con-ron; do
     only 'sorryAx' statement.lean hole.lean &
     only 'axiom.*\ba\b' statement.lean axiom.lean &
     only 'native_decide' statement.lean native.lean &
-    only 'BloodedProof.ndjson: invalid: application type mismatch \[at theorem t,' false.lean skipped.lean &
+    only 'proof.ndjson: invalid: application type mismatch \[at theorem t,' false.lean skipped.lean &
     # Without `sorry` in the statement nothing would be compared.
     only 'has no theorem t with `sorry`' right.lean right.lean &
     wait
-    only 'opaque constant secret another value' opaque-{open,closed}.lean &
-    only 'opaque constant secret another value' opaque2-{open,closed}.lean &
-    only 'opaque constant f another value' partial-{open,closed}.lean &
+    only 'opaque constant `secret` another value' opaque-{open,closed}.lean &
+    only 'opaque constant `secret` another value' opaque2-{open,closed}.lean &
+    only 'opaque constant `f` another value' partial-{open,closed}.lean &
     only 'leaves open what this means: axiom Claim$' axiom-{open,closed}.lean &
     only 'leaves open what this means: def answer$' hole-{open,closed}.lean &
     only 'leaves open what this means: def p$' inside-{open,closed}.lean &

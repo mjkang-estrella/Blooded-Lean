@@ -11,12 +11,12 @@ Every other word of the statement must keep its meaning: the proof may supply pr
 that are missing in STATEMENT.lean, but no definitions.
 
 A Lean file can run any program while it is compiled. Both files are therefore compiled
-and exported by bubblewrap (bwrap). It shows them the system in /usr, the programs, the
-imports and a folder of their own, and no network.
+and exported inside a sandbox made by bubblewrap (bwrap). It shows them the system in
+/usr, the programs, the imports and a folder of their own, and no network.
 
-Set LEAN_PATH for the imports of both files. Nobody checks that the definitions in these
-.olean files are those of a source text, so build them with official Lean from sources
-that you trust. Run scripts/checkers.sh once before.
+Set LEAN_PATH for the imports of both files. They decide what the text of the statement
+means, and nobody compares these .olean files with a source text. Build them with
+official Lean from sources that you trust. Run scripts/checkers.sh once before.
 """
 import argparse, json, os, pathlib, re, resource, shutil, signal, subprocess, sys, tempfile, textwrap, time
 
@@ -25,26 +25,39 @@ BUILD = ROOT / ".build"
 CHECKERS = BUILD / "checkers"
 LEAN_HOME = pathlib.Path(os.environ.get("LEAN_HOME") or
                          pathlib.Path.home() / ".elan/toolchains/leanprover--lean4---v4.33.1").absolute()
-# The checkers accept a fast operation on numbers only next to the others.
+# The checkers decline a file with some of these operations unless it has the others too.
 OPERATIONS = ["Nat." + x for x in "add sub mul div mod gcd pow log2 beq ble land lor xor shiftLeft shiftRight".split()]
 
 
-def run(what, command, log, env, out=None):
+def run(*steps):
+    """Run programs at the same time and stop all when one fails.
+
+    A step is (name, command, log, environment, file for the output or None).
+    """
     start = time.monotonic()
-    with open(log, "wb") as err, open(out or os.devnull, "wb") as sink:
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink if out else err, stderr=err, env=env)
-        try:
-            _, status, usage = os.wait4(child.pid, 0)
-        except BaseException:
+    children = {}
+    try:
+        for name, command, log, env, out in steps:
+            with open(log, "ab") as err, open(out or log, "ab") as sink:
+                child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink, stderr=err, env=env)
+            children[child.pid] = child, name, command, log
+        while children:
+            pid, status, usage = os.wait4(-1, 0)
+            child, name, command, log = children.pop(pid)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            # bwrap does not report what its child used.
+            cost = "" if command[0] == "bwrap" else \
+                f"{usage.ru_utime + usage.ru_stime:9.1f} s CPU {usage.ru_maxrss / 2**20:6.1f} GiB"
+            print(f"{name:<34}{time.monotonic() - start:8.1f} s{cost:<28}"
+                  f"{f'exit {child.returncode}' if status else 'ok'}", flush=True)
+            if status:
+                hint = "" if not re.search("has another type|does not declare alike", log.read_text(errors="replace")) else \
+                    "\nThe same text can still differ in constants that Lean generates, see docs/trust.md."
+                fail(log, f"NOT VERIFIED: {name} failed{hint}")
+    finally:
+        for child, *_ in children.values():
             child.kill()
             child.wait()
-            raise
-    code = child.returncode = os.waitstatus_to_exitcode(status)
-    # bwrap does not report what its child used.
-    cost = "" if command[0] == "bwrap" else \
-        f"{usage.ru_utime + usage.ru_stime:9.1f} s CPU {usage.ru_maxrss / 2**20:6.1f} GiB"
-    print(f"{what:<34}{time.monotonic() - start:8.1f} s{cost:<28}{'ok' if code == 0 else f'exit {code}'}", flush=True)
-    return code
 
 
 def fail(log, message):
@@ -57,7 +70,7 @@ def fail(log, message):
 
 
 def changed_opaque(statement, proof):
-    """Name an opaque constant of the statement that the proof may have changed.
+    """Name an opaque constant of the statement that the proof may have changed, if there is one.
 
     The checkers compare everything but the values of opaque constants. The exporter writes
     the operations and what the type of THEOREM needs first, so both files begin with the
@@ -73,7 +86,9 @@ def changed_opaque(statement, proof):
                 break
             same += len(block)
     line = re.compile(rb'^\{"opaque":.*', re.M).search(text, text.rfind(b"\n", 0, same) + 1)
-    parts, index = [], line and json.loads(line[0])["opaque"]["name"]
+    if not line:
+        return None
+    parts, index = [], json.loads(line[0])["opaque"]["name"]
     while index:
         kind, value = next((k, v) for k, v in json.loads(
             re.search(rb'^\{"in":%d,.*' % index, text, re.M)[0]).items() if k != "in")
@@ -107,6 +122,7 @@ def main():
         sys.exit("bwrap is missing. Install bubblewrap, or trust both files and use --no-sandbox.")
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # The system would keep a dump outside of the sandbox.
     for number in signal.SIGTERM, signal.SIGHUP:
         signal.signal(number, lambda n, _: sys.exit(128 + n))
 
@@ -118,11 +134,13 @@ def main():
     # The exporter calls `lean`.
     base = {"PATH": f"{LEAN_HOME / 'bin'}:/usr/bin:/bin", "LANG": "C.UTF-8", "BLOODED_KERNEL": "blood"}
     try:
-        for source, module, lean in [(args.statement, "BloodedStatement", LEAN_HOME / "bin/lean"),
-                                     (args.proof, "BloodedProof", args.lean.absolute())]:
-            folder = work / module
+        compilers, exporters = [], []
+        for source, side, lean in [(args.statement, "statement", LEAN_HOME / "bin/lean"),
+                                   (args.proof, "proof", args.lean.absolute())]:
+            # Lean puts the name of the module into some names, so both files get the same.
+            folder = work / side
             folder.mkdir()
-            shutil.copy(source, folder / f"{module}.lean")
+            shutil.copyfile(source, folder / "Blooded.lean")
             cage = []
             if not args.no_sandbox:
                 cage = ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -131,31 +149,36 @@ def main():
                 for seen in [LEAN_HOME, lean, exporter, *filter(pathlib.Path.is_dir, imports)]:
                     cage += ["--ro-bind", seen.resolve(), seen]
                 cage += ["--bind", folder, folder, "--chdir", folder,
-                         "--unshare-all", "--die-with-parent", "--new-session", "--"]
-            log = work / f"{module}.log"
-            if run(f"compile {source.name[:24]}", [*cage, lean, "-R", folder, "-o", folder / f"{module}.olean",
-                                                   folder / f"{module}.lean"], log, base | {"LEAN_PATH": path}):
-                fail(log, f"{source} does not compile")
-            if run("export", [*cage, exporter, module, "--", *OPERATIONS, args.theorem], log,
-                   base | {"LEAN_PATH": f"{folder}:{path}"}, work / f"{module}.ndjson"):
-                fail(log, f"Cannot export {args.theorem} from {source}")
-        files = work / "BloodedStatement.ndjson", work / "BloodedProof.ndjson"
+                         "--unshare-all", "--die-with-parent", "--new-session", "--as-pid-1", "--"]
+            log = work / f"{side}.log"
+            compilers.append((f"compile {source.name[:24]}",
+                              [*cage, lean, "-R", folder, "-o", folder / "Blooded.olean", folder / "Blooded.lean"],
+                              log, base | {"LEAN_PATH": path}, None))
+            exporters.append((f"export {source.name[:25]}",
+                              [*cage, exporter, "Blooded", "--", *OPERATIONS, args.theorem],
+                              log, base | {"LEAN_PATH": f"{folder}:{path}"}, work / f"{side}.export"))
+        run(*compilers)
+        run(*exporters)
+        # The proof had its file open and might still write to it. Everything below reads a copy.
+        files = work / "statement.ndjson", work / "proof.ndjson"
+        for file in files:
+            shutil.copyfile(file.with_suffix(".export"), file)
+            file.with_suffix(".export").unlink()
+        # The main theorems of the checkers speak of the arguments `--compare -- STATEMENT PROOF`.
+        # The number of threads is not among them. It has no influence on the verdict.
+        jobs = [f"--jobs={args.jobs}"] if args.jobs else []
+        run(*((c.name, [c, "--compare", *jobs, "--", *files], work / f"{c.name}.log", base, None) for c in checkers))
         for checker in checkers:
             log = work / f"{checker.name}.log"
-            # The main theorems of the checkers speak of the arguments `--compare -- STATEMENT PROOF`.
-            # The number of threads is not among them. It has no influence on the verdict.
-            jobs = [f"--jobs={args.jobs}"] if args.jobs else []
-            if run(checker.name, [checker, "--compare", *jobs, "--", *files], log, base):
-                fail(log, f"{checker.name}: NOT VERIFIED")
-            # The checkers name everything that the statement leaves open and the proof supplies.
+            # The checkers name every axiom and everything with `sorry` that the proof supplies.
             supplied = re.findall(rf"^{re.escape(checker.name)}: (\S+) (.*) justified by the solution$",
                                   log.read_text(errors="replace"), re.M)
             if ("theorem", args.theorem) not in supplied:
                 fail(log, f"{args.statement} has no theorem {args.theorem} with `sorry`. Is the name spelled like that?")
             if terms := [f"{kind} {name}" for kind, name in supplied if kind != "theorem"]:
                 fail(log, f"{args.statement} leaves open what this means: {', '.join(terms)}")
-        if name := changed_opaque(*files):
-            sys.exit(f"The proof may give the opaque constant {name} another value than {args.statement}")
+        if (name := changed_opaque(*files)) is not None:
+            sys.exit(f"The proof may give the opaque constant `{name}` another value than {args.statement}")
     finally:
         if args.keep:
             print(f"Files in {work}")

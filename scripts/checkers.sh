@@ -11,6 +11,7 @@ cd "$dir"
 release=lean-4.37.0-linux
 hash=7b808df6098591a7f3ce1d473e7a6d55043683fc9fb35242db744ce871f25a43
 if [[ ! -x bin/con-leche || ! -x bin/con-ron ]]; then
+    command -v zstd > /dev/null || { echo "Install zstd first." >&2; exit 1; }
     [[ -f $release.tar.zst ]] || {
         curl --retry 3 -fsSL "https://github.com/leanprover/lean4/releases/download/v4.37.0/$release.tar.zst" -o "$release.part"
         mv "$release.part" "$release.tar.zst"

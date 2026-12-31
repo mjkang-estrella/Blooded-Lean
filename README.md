@@ -48,21 +48,22 @@ information in the binary identifies its upstream Lean base.
 ### Final verdict
 
 ```sh
-scripts/checkers.sh # once
-export LEAN_PATH=... # imports of both files
+scripts/checkers.sh # once, needs zstd
+export LEAN_PATH=$(cd PROJECT; lake env printenv LEAN_PATH) # imports, built with Lean 4.33.1
 scripts/verify.py STATEMENT.lean PROOF.lean THEOREM
 ```
 
-`STATEMENT.lean` declares the theorem with `sorry`. The script compiles the proof
-with the fast build, exports it with everything it needs and hands both to con-leche
-and con-ron, the checkers in the official Lean 4.37 release. They check all of it
-again, Mathlib included, and compare the theorem with your statement. The proof may
-use Lean's axioms only and must leave the definitions in the statement as they are.
-It runs in a sandbox, which needs bubblewrap (`bwrap`).
+`STATEMENT.lean` declares the theorem with `sorry` and is compiled by official Lean.
+The fast build compiles `PROOF.lean`. The script exports both with everything they need
+and hands the two exports to con-leche and con-ron, the checkers in the official Lean
+4.37 release. They check all of it again, Mathlib included, and compare the theorem with
+your statement. The proof may use Lean's axioms only and must leave the definitions in
+the statement as they are. Both files are compiled in a sandbox, which needs bubblewrap
+(`bwrap`).
 
-Both checkers come with a soundness proof in Lean. The verdict does not depend on
-the fast build. It does depend on the statement, on the `.olean` files with the
-definitions it uses, and on this short script. See
+Both checkers come with a soundness proof in Lean. An error of the fast build cannot
+make the script print `VERIFIED` for a false statement. The verdict does depend on the
+statement, on the `.olean` files it imports, and on this short script. See
 [trust](docs/trust.md#final-verdict) for the whole list.
 
 ### Optional memory saving

@@ -29,26 +29,33 @@ has a theorem with the same conclusion, about the Lean model of the Rust program
 [Aeneas](https://github.com/AeneasVerif/aeneas) makes.
 
 The fast build, its `.olean` file of the proof and the export of the proof need no
-trust. If one of them is wrong, the checkers refuse the proof. This remains to trust:
+trust. If one of them is wrong, a right proof may be refused, or the checkers see
+another proof than the one in the text. They accept it only if it proves the statement.
+This remains to trust:
 
 - **The statement.** Official Lean compiles `STATEMENT.lean`. Read it and the
-  definitions it uses. No checker can do that for you.
-- **The imports of the statement**, as far as it uses their definitions. They are
-  taken as `.olean` files from `LEAN_PATH`. The checkers check their proofs again, but
-  nobody checks that a definition in them is the one in the source text. Build them
-  with official Lean from sources that you trust.
+  definitions it uses. No checker can do that for you. Options in a lakefile are not
+  in force. With `set_option autoImplicit false` a misspelled name is an error.
+- **The imports of the statement.** Their definitions, instances, notation, macros and
+  options decide what the text of the statement means. They are taken as `.olean` files
+  from `LEAN_PATH`. The checkers check the proofs in them again, but nobody compares
+  them with a source text. Build them with official Lean from sources that you trust.
+  `set_option pp.all true in #check @THEOREM` shows what Lean understood.
 - **The way to the checkers.** [lean4export](https://github.com/leanprover/lean4export)
   writes the statement to a file. `checkers.sh` and `verify.py` choose the programs,
   the files and the arguments and read the answer. Bubblewrap and the operating system
-  keep the proof away from all of this.
+  keep the proof away from all of this. The checkers read a copy of the exports that
+  the proof never had access to.
 - **The checkers as programs.** For con-leche the Lean compiler, its runtime, GMP and
-  a hash function in C. For con-ron the Rust compiler and its library, the translation
-  by Aeneas and the use of threads. An error of this kind has to occur in both to go
-  unnoticed.
-- **The proofs about them**, checked by Lean's kernel, and the existence of the set
-  theory. Both proofs share the definition of a model, the meaning of the file format
-  and the assumption that files do not change during the run. The second checker does
-  not help against an error there.
+  a hash function in C. For con-ron the Rust compiler and its library, a memory
+  allocator in C, the translation by Aeneas with models of a few library functions
+  written by hand, and the use of threads. An error of this kind has to occur in both
+  to go unnoticed.
+- **The proof about con-leche**, checked by Lean's kernel, with its definition of a
+  model and of the file format, the assumption that files do not change during the run,
+  and the existence of the set theory. The proof about con-ron shows that it accepts
+  only what con-leche accepts, and builds on the first one. The second checker does not
+  help against an error there.
 
 We built the released revision of con-leche (`b3998526`) with Lean 4.36.0. The program
 is identical to the one in the release, byte for byte, and `#print axioms` lists
@@ -59,21 +66,33 @@ about an embedded text that compiled Lean code found by evaluation.
 **What the statement leaves open.** The theorem allows the proof to choose the value of
 every constant that STATEMENT does not fix for the checkers: axioms, `opaque` and
 `partial` definitions, and definitions with `sorry`. A proof could define
-`Float.sin x := x`. The script refuses such proofs. The checkers name the axioms and the
-definitions with `sorry`. Opaque constants they do not name, so the script compares the
-two exports up to the last of them, byte for byte. Only theorems with `sorry` may be
-supplied by the proof, THEOREM among them. A statement with `def answer : Nat := sorry`
-can therefore not be verified. In rare cases the script refuses a right proof, because
-something before an opaque constant differs. Put the definitions in a module that both
-files import.
+`Float.sin x := x`. The script refuses such proofs. The checkers name the axioms and all
+constants with `sorry`. They do not name an opaque constant that has a value, so the
+script compares the two exports up to the last of these, byte for byte. Only theorems
+with `sorry` may be supplied by the proof, THEOREM among them. A statement with
+`def answer : Nat := sorry` can therefore not be verified.
+
+**Right proofs that are refused.** Lean stores proofs and `match` expressions inside of a
+statement under the name of the first declaration that needs them. If a lemma before
+THEOREM uses the same `a[i]` or `match`, the statement refers to `lemma._proof_1` instead
+of `THEOREM._proof_1`, and the checkers report another type. The safe way is a statement
+`theorem t : Goal`, with `def Goal : Prop := ...` in a module that both files import.
+Lemmas inside of the proof (`have`) do no harm either.
 
 **Sandbox.** A Lean file can run any program while it is compiled. A proof could replace
-the exported statement or the checkers, or ask a service of the desktop to do it. The
-script compiles and exports both files in a sandbox of
+the exported statement or the checkers, or ask a service of the desktop to do it. With a
+forged `.olean` file it can also run a program during the export. The script compiles and
+exports both files in a sandbox of
 [bubblewrap](https://github.com/containers/bubblewrap). They see `/usr`, the compiler,
-the exporter, the imports and a folder of their own, the only place they can write to.
+the exporter, the imports and a folder of their own. What they write elsewhere vanishes.
 There is no network, and no socket of another program. `--no-sandbox` turns this off.
 Use it only for files that you trust.
+
+The sandbox protects the verdict. It is stricter than the one of `lake comparator` in
+Lean 4.37, but it is no protection against malware. All system calls are allowed. A
+program made for this can add keys to your session keyring, ask the kernel to look up
+names in the network, or go on running after you interrupt the script. Use a virtual
+machine for files from an attacker.
 
 **Differences to official Lean.** The checkers follow the rules of Lean 4.37, with
 extensions that their theorem covers (con-leche, `OVERVIEW.md`, section 14), and count no
@@ -90,9 +109,9 @@ the option out. con-leche then uses all processors and more memory, con-ron at m
 
 [verify-test.sh](../scripts/verify-test.sh) covers proofs that must be refused: another
 statement, a redefined name, `sorry`, additional axioms, `native_decide`, a false theorem
-that never passed a kernel, and a value for each kind of open constant. It also looks for
-a way out of the sandbox and has a proof that replaces the statement, which works only
-without the sandbox.
+that never passed a kernel, and a value for each kind of open constant. It also checks
+that a proof in the sandbox sees no socket, no foreign file that it can write to and
+nothing of the statement.
 
 [Doppio](https://github.com/leanprover/doppio) goes further in one respect. Its theorem
 is about the bytes of the x86-64 program, with a model of the processor and of Linux
