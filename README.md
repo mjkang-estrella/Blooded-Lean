@@ -57,7 +57,7 @@ scripts/verify.py STATEMENT.lean PROOF.lean THEOREM
 with the fast build, exports it with everything it needs and hands both to con-leche
 and con-ron, the checkers in the official Lean 4.37 release. They check all of it
 again, Mathlib included, accept no axioms but Lean's three and compare the theorem
-with your statement. Both come with a soundness proof in Lean, so the verdict does
+with your statement. The script needs bubblewrap (`bwrap`). Both checkers come with a soundness proof in Lean, so the verdict does
 not depend on any code of this repository. See [trust](docs/trust.md#final-verdict).
 
 ### Optional memory saving

@@ -41,6 +41,17 @@ What this leaves to trust:
 The fast build, its `.olean` file and the export of the proof need no trust. If one of
 them is wrong, the checkers refuse the proof.
 
+A Lean file can run any program while it is compiled, so a proof could replace the
+exported statement or the checkers. The script compiles and exports the proof in a
+sandbox of [bubblewrap](https://github.com/containers/bubblewrap), without network and
+with write access to one folder of its own. `--no-sandbox` turns this off. Use it only
+for files that you trust. The statement and the imports run without a sandbox.
+
+We built the released revision of con-leche (`b3998526`) with Lean 4.36.0. The program
+is identical to the one in the release, byte for byte, and `#print axioms` lists
+`propext`, `Classical.choice` and `Quot.sound` for `main_compare_json_model`. We did not
+do the same for con-ron.
+
 The script passes `--jobs=8`, which is not among the arguments in the theorem. con-leche
 documents that the verdict does not depend on it. `--jobs 0` leaves the option out. The
 checkers then use all processors and more memory.
@@ -49,7 +60,8 @@ The checkers follow the rules of Lean 4.37 and count no heartbeats. They can acc
 proof on which official Lean 4.33.1 runs out of time, and refuse one that official Lean
 accepts. [verify-test.sh](../scripts/verify-test.sh) covers proofs that must be refused:
 another statement, a redefined name, `sorry`, additional axioms, `native_decide` and a
-false theorem that never passed a kernel.
+false theorem that never passed a kernel. It also has a proof that tries to replace the
+statement, and shows that this works without the sandbox.
 
 [Doppio](https://github.com/leanprover/doppio) goes further. Its theorem is about the
 bytes of the x86-64 program, without a compiler to trust. It reads the same files and is
