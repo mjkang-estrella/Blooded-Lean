@@ -3,7 +3,8 @@
 In `blood` mode a wrong answer from the machine can make Lean accept a false
 theorem. The compiler in `bridge/`, the machine in `kernel/`, the Blood
 compiler and runtime, and the patch all become part of the trusted code.
-Final verification belongs to **unmodified official Lean**, starting from the
+So this mode is for work in progress. The [final verdict](#final-verdict) belongs to
+checkers that were proved sound, or to **unmodified official Lean** starting from the
 original source and trusted imports.
 
 In `shadow` mode the machine only observes. Each of its results is compared with
@@ -14,6 +15,46 @@ The [substitutions in C++](../bridge/replace.hpp) follow the same modes. In `blo
 mode the kernel and the elaborator rely on them. In `shadow` mode every result is
 compared with Lean's, including names and binder kinds, and a difference aborts
 the process. The table for comparing terms is in use in all modes.
+
+## Final verdict
+
+[verify.py](../scripts/verify.py) asks two programs from the official Lean 4.37
+release: [con-leche](https://github.com/leanprover/con-leche), written in Lean, and
+[con-ron](https://github.com/leanprover/con-ron), the same algorithm in Rust. The
+theorem `main_compare_json_model` of con-leche says of a run that ends with exit
+code 0 on the arguments `--compare -- STATEMENT PROOF`: the constants declared in the
+file STATEMENT have a model in every set theory with enough universes. A theorem with
+`sorry` in STATEMENT is one of them, so what it states holds in the model. con-ron
+has the same theorem.
+
+What this leaves to trust:
+
+- **The statement.** Official Lean compiles `STATEMENT.lean` and its imports, and
+  [lean4export](https://github.com/leanprover/lean4export) writes them to the file.
+  Read the statement and the definitions it uses. No checker can do that for you.
+- **The checkers as programs.** For con-leche the Lean compiler, its runtime and GMP,
+  for con-ron the Rust compiler and the translation of Rust to Lean by Aeneas. An
+  error has to occur in both to go unnoticed.
+- **The proofs about them**, checked by Lean's kernel with its three axioms, and the
+  existence of the set theory.
+
+The fast build, its `.olean` file and the export of the proof need no trust. If one of
+them is wrong, the checkers refuse the proof.
+
+The script passes `--jobs=8`, which is not among the arguments in the theorem. con-leche
+documents that the verdict does not depend on it. `--jobs 0` leaves the option out. The
+checkers then use all processors and more memory.
+
+The checkers follow the rules of Lean 4.37 and count no heartbeats. They can accept a
+proof on which official Lean 4.33.1 runs out of time, and refuse one that official Lean
+accepts. [verify-test.sh](../scripts/verify-test.sh) covers proofs that must be refused:
+another statement, a redefined name, `sorry`, additional axioms, `native_decide` and a
+false theorem that never passed a kernel.
+
+[Doppio](https://github.com/leanprover/doppio) goes further. Its theorem is about the
+bytes of the x86-64 program, without a compiler to trust. It reads the same files and is
+much faster on most proofs. The script does not use it, because it gives no verdict on
+some long numbers, such as those in A038098.
 
 ## Why results should agree
 
@@ -93,7 +134,7 @@ constant. The points that need care are listed here.
 
 The machine can succeed on a term where official Lean runs out of heartbeats,
 memory or stack, and heartbeats are counted differently. Such a proof still
-fails the final check. `BLOODED_KERNEL=shadow` finds disagreements, not
+fails a final check with official Lean. `BLOODED_KERNEL=shadow` finds disagreements, not
 differences in resource use.
 
 ## The language boundary

@@ -38,11 +38,27 @@ packages are installed by either script.
 | `shadow` | Run both, report mismatches and use only Lean's own reduction. |
 | `blood` | Use the machine's result on supported terms. This extends the trusted code base. |
 
-Use **unmodified official Lean** for final verification. This executable is for
-experiments with trusted source files. Keep its outputs separate from production
+This executable is for work in progress on trusted source files. Get the final
+verdict from the [checkers that were proved sound](#final-verdict) or from
+**unmodified official Lean**. Keep its outputs separate from production
 Lake caches. The commands above only check source files. The wrapper does not
 install an elan toolchain or change the meaning of `lake build`. The version
 information in the binary identifies its upstream Lean base.
+
+### Final verdict
+
+```sh
+scripts/checkers.sh # once
+export LEAN_PATH=... # imports of both files
+scripts/verify.py STATEMENT.lean PROOF.lean THEOREM
+```
+
+`STATEMENT.lean` declares the theorem with `sorry`. The script compiles the proof
+with the fast build, exports it with everything it needs and hands both to con-leche
+and con-ron, the checkers in the official Lean 4.37 release. They check all of it
+again, Mathlib included, accept no axioms but Lean's three and compare the theorem
+with your statement. Both come with a soundness proof in Lean, so the verdict does
+not depend on any code of this repository. See [trust](docs/trust.md#final-verdict).
 
 ### Optional memory saving
 
@@ -74,8 +90,8 @@ Blood mode also replaces Lean's functions for substitution by [faster ones in
 C++](bridge/replace.hpp).
 
 The source patch is applied to a private copy. The build links the modified
-kernel files ahead of the upstream archive. No proof export or separate verifier
-process is involved.
+kernel files ahead of the upstream archive. Only the final verdict uses an export
+and separate programs.
 
 ## Validation and next steps
 
