@@ -5,9 +5,9 @@ by the reduction rules of the kernel. It shows that this is feasible. Nothing us
 
 | File | Content |
 | --- | --- |
-| [Spec.lean](Spec.lean) | Terms and the reduction rules as an inductive relation, 134 lines. This has to be read. |
+| [Spec.lean](Spec.lean) | Terms and the reduction rules as an inductive relation, and the assumptions about the environment. |
 | [Eval.lean](Eval.lean) | Code, values and the evaluator. Arguments are evaluated when needed and at most once, with Lean's `Thunk`. |
-| [Sound.lean](Sound.lean) | The proof. |
+| [Sound.lean](Sound.lean) | What values and code stand for (`Rep`, `Cd`), and the proof. |
 | [Bench.lean](Bench.lean) | An unproved translation from `Lean.Expr`, to measure the speed. |
 
 ```lean
@@ -19,6 +19,15 @@ If the code `c` stands for the closed term `t` and the evaluator returns the num
 then `t` reduces to `k`. `eval_const` says the same for constructors such as `true`. The
 proof has no `sorry` and uses the axioms `propext` and `Quot.sound`. The evaluator may
 give up at any time, so there is no claim that it finds a result.
+
+To know what the theorem says, read `Spec.lean` and the definitions of `Rep`, `Reps`,
+`Cd`, `HeadOk` and `RuleOk` in `Sound.lean`. `Cd E c t` allows code that always gives up
+and code for something that `t` reduces to. A proved translation would remove these
+definitions from the statement. `Red` is a relation on terms without types. The kernel
+gets the same results for terms that it has checked.
+
+The theorem is about the function `eval`. A compiled run also needs trust in the Lean
+compiler, its runtime and GMP.
 
 It covers beta, delta with universe levels, zeta, projections, recursors, literals and
 14 operations on `Nat`.

@@ -79,11 +79,21 @@ structure Rule where
 /-- What the rules need to know about a constant. -/
 inductive Decl
   | defn (ps : List Name) (value : Term)
-  | ctor (nparams nfields : Nat)
+  /-- `ind` is the inductive type. -/
+  | ctor (ind : Name) (nparams nfields : Nat)
   /-- `npre` counts parameters, motives and minor premises. -/
   | recr (ps : List Name) (npre nindices : Nat) (rules : List Rule)
 
 abbrev Env := Name → Option Decl
+
+/-- What the theorems assume about the environment: `Bool` and `Nat` have the usual constructors.
+Like the kernel, the rule `bin` takes the operations on `Nat` by their names. It is right only if
+these names have the definitions of Lean. -/
+structure Std (E : Env) : Prop where
+  true : E ``Bool.true = some (.ctor ``Bool 0 0)
+  false : E ``Bool.false = some (.ctor ``Bool 0 0)
+  zero : E ``Nat.zero = some (.ctor ``Nat 0 0)
+  succ : E ``Nat.succ = some (.ctor ``Nat 0 1)
 
 inductive Op
   | add | sub | mul | div | mod | gcd | beq | ble | land | lor | xor | shl | shr | pow
@@ -112,13 +122,13 @@ inductive Step (E : Env) : Term → Term → Prop
   | projC : Step E e e' → Step E (.proj S i e) (.proj S i e')
   | beta : Closed a → Step E (.app (.lam ty b) a) (b.sub [a] 0)
   | zeta : Closed v → Step E (.letE ty v b) (b.sub [v] 0)
-  | delta : E c = some (.defn ps v) → Step E (.const c ls) (v.instL ps ls)
-  | iota : E r = some (.recr ps npre nidx rules) → rule ∈ rules →
-      E rule.ctor = some (.ctor np rule.nfields) →
+  | delta : E c = some (.defn ps v) → ps.length = ls.length → Step E (.const c ls) (v.instL ps ls)
+  | iota : E r = some (.recr ps npre nidx rules) → ps.length = ls.length → rule ∈ rules →
+      E rule.ctor = some (.ctor S np rule.nfields) →
       pre.length = npre → idx.length = nidx → cps.length = np → fs.length = rule.nfields →
       Step E (apps (.const r ls) (pre ++ (idx ++ [apps (.const rule.ctor ls') (cps ++ fs)])))
         (apps (rule.rhs.instL ps ls) (pre ++ fs))
-  | proj : E c = some (.ctor np nf) → cps.length = np → fs.length = nf → fs[i]? = some a →
+  | proj : E c = some (.ctor S np nf) → cps.length = np → fs.length = nf → fs[i]? = some a →
       Step E (.proj S i (apps (.const c ls) (cps ++ fs))) a
   | zero : Step E (.nat 0) (.const ``Nat.zero [])
   | succ : Step E (.nat (n+1)) (.app (.const ``Nat.succ []) (.nat n))

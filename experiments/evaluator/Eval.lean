@@ -4,6 +4,7 @@ namespace VE
 
 structure CtorInfo where
   name : Name
+  ind : Name
   tag : Nat
   np : Nat
   nf : Nat
@@ -15,7 +16,7 @@ inductive Code
   | lam (b : Code)
   | app (f a : Code)
   | letE (v b : Code)
-  | proj (i : Nat) (e : Code)
+  | proj (S : Name) (i : Nat) (e : Code)
   | glob (th : Thunk Val)
   | head (h : Head)
   | bin (o : Op) (a b : Code)
@@ -49,9 +50,12 @@ def look : List Val → Nat → Val
   | v :: _, 0 => v
   | _ :: ρ, i+1 => look ρ i
 
-def trueI : CtorInfo := ⟨``Bool.true, 1, 0, 0⟩
-def falseI : CtorInfo := ⟨``Bool.false, 0, 0, 0⟩
+def trueI : CtorInfo := ⟨``Bool.true, ``Bool, 1, 0, 0⟩
+def falseI : CtorInfo := ⟨``Bool.false, ``Bool, 0, 0, 0⟩
 def boolV (b : Bool) : Val := if b then .ctor trueI [] else .ctor falseI []
+
+/-- No result gets more bits than this. GMP ends the program when there is no memory. -/
+def maxBits : Nat := 1073741824
 
 def op : Op → Nat → Nat → Val
   | .add, a, b => .nat (a + b)
@@ -65,9 +69,9 @@ def op : Op → Nat → Nat → Val
   | .land, a, b => .nat (Nat.land a b)
   | .lor, a, b => .nat (Nat.lor a b)
   | .xor, a, b => .nat (Nat.xor a b)
-  | .shl, a, b => if b ≤ 16777216 then .nat (Nat.shiftLeft a b) else .err
+  | .shl, a, b => if a.log2 + b ≤ maxBits then .nat (Nat.shiftLeft a b) else .err
   | .shr, a, b => .nat (Nat.shiftRight a b)
-  | .pow, a, b => if b ≤ 16777216 then .nat (Nat.pow a b) else .err
+  | .pow, a, b => if (a.log2 + 1) * b ≤ maxBits then .nat (Nat.pow a b) else .err
 
 abbrev Ev := Code → List Val → List Val → Val
 
@@ -145,8 +149,8 @@ def eval : Nat → Code → List Val → List Val → Val
       | v :: σ => eval n b (v :: ρ) σ
     | .app f a => eval n f ρ (delay (eval n) a ρ :: σ)
     | .letE v b => eval n b (delay (eval n) v ρ :: ρ) σ
-    | .proj i e => match eval n e ρ [] with
-      | .ctor _ fs => applyV (eval n) (force (look fs i)) σ
+    | .proj S i e => match eval n e ρ [] with
+      | .ctor ci fs => if ci.ind = S then applyV (eval n) (force (look fs i)) σ else .err
       | _ => .err
     | .glob th => applyV (eval n) th.get σ
     | .head h => runHead (eval n) h σ

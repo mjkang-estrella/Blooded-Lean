@@ -123,7 +123,7 @@ mutual
 inductive Rep (E : Env) : Val → Term → Prop
   | err : Rep E .err t
   | nat : Red E t (.nat n) → Rep E (.nat n) t
-  | ctor : Red E t (apps (.const ci.name ls) (ps ++ ts)) → E ci.name = some (.ctor ci.np ci.nf) →
+  | ctor : Red E t (apps (.const ci.name ls) (ps ++ ts)) → E ci.name = some (.ctor ci.ind ci.np ci.nf) →
       ps.length = ci.np → ts.length = ci.nf → Reps E fs ts → Rep E (.ctor ci fs) t
   | clos : Red E t (.lam ty (b.sub s 1)) → Reps E ρ s → Cd E c b → ClosedN (1 + s.length) b → Rep E (.clos c ρ) t
   | pap : Red E t (apps h ts) → HeadOk E hd h → Reps E vs ts → Rep E (.pap hd vs) t
@@ -139,7 +139,7 @@ inductive Cd (E : Env) : Code → Term → Prop
   | lam : Cd E c b → Cd E (.lam c) (.lam ty b)
   | app : Cd E f t → Cd E a u → Cd E (.app f a) (.app t u)
   | letE : Cd E v t → Cd E b u → Cd E (.letE v b) (.letE ty t u)
-  | proj : Cd E e t → Cd E (.proj i e) (.proj S i t)
+  | proj : Cd E e t → Cd E (.proj S i e) (.proj S i t)
   | glob : Rep E th.get t → Closed t → Cd E (.glob th) t
   | head : HeadOk E h t → Closed t → Cd E (.head h) t
   | bin : Cd E a t → Cd E b u → Cd E (.bin o a b) (.app (.app (.const o.name []) t) u)
@@ -148,15 +148,15 @@ inductive Cd (E : Env) : Code → Term → Prop
   | red : (∀ s, (∀ t ∈ s, Closed t) → ClosedN s.length t → Red E (t.sub s 0) (t'.sub s 0)) →
       (∀ k, ClosedN k t → ClosedN k t') → Cd E c t' → Cd E c t
 inductive HeadOk (E : Env) : Head → Term → Prop
-  | ctor : E ci.name = some (.ctor ci.np ci.nf) → HeadOk E (.ctor ci) (.const ci.name ls)
+  | ctor : E ci.name = some (.ctor ci.ind ci.np ci.nf) → HeadOk E (.ctor ci) (.const ci.name ls)
   | succ : HeadOk E .succ (.const ``Nat.succ [])
   | bin : HeadOk E (.bin o) (.const o.name [])
-  | elim {codes : Array RuleCode} : E r = some (.recr ps npre nidx rules) →
+  | elim {codes : Array RuleCode} : E r = some (.recr ps npre nidx rules) → ps.length = ls.length →
       (∀ (i : Nat) (c : Name) (code : Code), codes[i]? = some (RuleCode.mk c code) → RuleOk E r ps ls rules c code) →
       HeadOk E (.elim nb npre nidx codes) (.const r ls)
 /-- Variable 0 of the code of a rule is the recursor itself. -/
 inductive RuleOk (E : Env) : Name → List Name → List Lvl → List Rule → Name → Code → Prop
-  | mk : rule ∈ rules → E rule.ctor = some (.ctor np rule.nfields) →
+  | mk : rule ∈ rules → E rule.ctor = some (.ctor S np rule.nfields) →
       Cd E code t → ClosedN 1 t → t.sub [.const r ls] 0 = rule.rhs.instL ps ls →
       RuleOk E r ps ls rules rule.ctor code
 end
@@ -167,7 +167,7 @@ theorem Cd.ind {E : Env} {P : (c : Code) → (t : Term) → Cd E c t → Prop}
     (lam : ∀ {c b ty} (h : Cd E c b), P (.lam c) (.lam ty b) (.lam h))
     (app : ∀ {f t a u} (h : Cd E f t) (h' : Cd E a u), P (.app f a) (.app t u) (.app h h'))
     (letE : ∀ {v t b u ty} (h : Cd E v t) (h' : Cd E b u), P (.letE v b) (.letE ty t u) (.letE h h'))
-    (proj : ∀ {e t i S} (h : Cd E e t), P (.proj i e) (.proj S i t) (.proj h))
+    (proj : ∀ {e t i S} (h : Cd E e t), P (.proj S i e) (.proj S i t) (.proj h))
     (glob : ∀ {th t} (h : Rep E (Thunk.get th) t) (h' : Closed t), P (.glob th) t (.glob h h'))
     (head : ∀ {h t} (h1 : HeadOk E h t) (h2 : Closed t), P (.head h) t (.head h1 h2))
     (bin : ∀ {a t b u o} (h : Cd E a t) (h' : Cd E b u), P (.bin o a b) (.app (.app (.const (Op.name o) []) t) u) (.bin h h'))
@@ -262,13 +262,6 @@ theorem Reps.takeApp {vs vs' : List Val} {ts ts' : List Term} (h : Reps E vs ts)
 
 /-! ### The evaluator -/
 
-/-- What we assume about the environment: `Bool` is the usual type. -/
-structure Std (E : Env) : Prop where
-  true : E ``Bool.true = some (.ctor 0 0)
-  false : E ``Bool.false = some (.ctor 0 0)
-  zero : E ``Nat.zero = some (.ctor 0 0)
-  succ : E ``Nat.succ = some (.ctor 0 1)
-
 /-- The induction hypothesis on the evaluator. -/
 def EvOk (E : Env) (ev : Ev) : Prop :=
   ∀ {c t ρ s σ as}, Cd E c t → ClosedN s.length t → Reps E ρ s → Reps E σ as →
@@ -302,11 +295,11 @@ theorem op_ok (hE : Std E) {o : Op} {a b : Nat} : Rep E (op o a b) (o.result a b
     | exact hb _
     | (simp only [op]; split <;> first | exact .err | exact .nat .refl)
 
-theorem rule_ok {ev : Ev} (hev : EvOk E ev) {r : Name} {ls : List Lvl} {ps : List Name} {npre nidx np nf : Nat}
+theorem rule_ok {ev : Ev} (hev : EvOk E ev) {r S : Name} {ls : List Lvl} {ps : List Name} {npre nidx np nf : Nat}
     {rules : List Rule} {codes : Array RuleCode} {nb : Bool} {tag : Nat} {name : Name} {vs : List Val} {pre idx cps fs rest : List Term} {ls' : List Lvl}
-    (hr : E r = some (.recr ps npre nidx rules))
+    (hr : E r = some (.recr ps npre nidx rules)) (hl : ps.length = ls.length)
     (hcodes : ∀ (i : Nat) (c : Name) (code : Code), codes[i]? = some (RuleCode.mk c code) → RuleOk E r ps ls rules c code)
-    (hc : E name = some (.ctor np nf)) (hpre : pre.length = npre) (hidx : idx.length = nidx)
+    (hc : E name = some (.ctor S np nf)) (hpre : pre.length = npre) (hidx : idx.length = nidx)
     (hcps : cps.length = np) (hfs : fs.length = nf) (hargs : Reps E vs (pre ++ (fs ++ rest))) :
     Rep E (runRule ev (.elim nb npre nidx codes) codes tag name vs)
       (apps (.const r ls) (pre ++ (idx ++ (apps (.const name ls') (cps ++ fs) :: rest)))) := by
@@ -322,11 +315,11 @@ theorem rule_ok {ev : Ev} (hev : EvOk E ev) {r : Name} {ls : List Lvl} {ps : Lis
       rename_i t
       rw [hc] at h2; cases h2
       have hself : Reps E [.pap (.elim nb npre nidx codes) []] [.const r ls] :=
-        .cons (.pap (ts := []) .refl (.elim hr hcodes) .nil) trivial .nil
+        .cons (.pap (ts := []) .refl (.elim hr hl hcodes) .nil) trivial .nil
       have := hev h3 (s := [.const r ls]) h4 hself hargs
       rw [h5] at this
       refine this.red ?_
-      have step := Step.iota (ls := ls) (ls' := ls') hr h1 hc hpre hidx hcps hfs
+      have step := Step.iota (ls := ls) (ls' := ls') hr hl h1 hc hpre hidx hcps hfs
       have := (Red.one step).apps rest
       simpa [apps_append] using this
 
@@ -382,12 +375,12 @@ theorem head_ok (hE : Std E) {ev : Ev} (hev : EvOk E ev) {h : Head} {t : Term} {
               · exact .err
           · exact .err
     · exact .pap .refl .bin hσ
-  | elim hr hcodes =>
+  | elim hr hl hcodes =>
     rename_i r ps npre nidx rules ls nb codes
     simp only [runHead]
     have hd := hσ.drop (npre + nidx)
     split
-    · exact .pap .refl (.elim hr hcodes) hσ
+    · exact .pap .refl (.elim hr hl hcodes) hσ
     · rename_i m rest hm
       rw [hm] at hd
       generalize hts : as.drop (npre + nidx) = ts at hd
@@ -401,13 +394,13 @@ theorem head_ok (hE : Std E) {ev : Ev} (hev : EvOk E ev) {h : Head} {t : Term} {
         have hpre : (as.take npre).length = npre := by simp; omega
         have hidx : ((as.drop npre).take nidx).length = nidx := by simp; omega
         have h1 := h1.force
-        have done : ∀ {vs name np nf tag cps fs ls'}, Red E mt (apps (.const name ls') (cps ++ fs)) →
-            E name = some (.ctor np nf) → cps.length = np → fs.length = nf →
+        have done : ∀ {vs name S np nf tag cps fs ls'}, Red E mt (apps (.const name ls') (cps ++ fs)) →
+            E name = some (.ctor S np nf) → cps.length = np → fs.length = nf →
             Reps E vs (as.take npre ++ (fs ++ rest')) →
             Rep E (runRule ev (.elim nb npre nidx codes) codes tag name vs) (apps (.const r ls) as) := by
-          intro vs name np nf tag cps fs ls' hm hn hcps hfs hvs
+          intro vs name S np nf tag cps fs ls' hm hn hcps hfs hvs
           rw [has]
-          refine (rule_ok (ls' := ls') hev hr hcodes hn hpre hidx hcps hfs hvs).red ?_
+          refine (rule_ok (ls' := ls') hev hr hl hcodes hn hpre hidx hcps hfs hvs).red ?_
           have := hm.apps_mid (f := .const r ls) (as.take npre ++ (as.drop npre).take nidx) rest'
           simpa [List.append_assoc] using this
         split
@@ -504,6 +497,10 @@ theorem eval_ok (hE : Std E) : ∀ n, EvOk E (eval n) := by
         cases he with
         | ctor h4 h5 h6 h7 h8 =>
           rename_i ls ps ts
+          split
+          case isFalse => exact .err
+          rename_i hS
+          subst hS
           by_cases hi : i < ts.length
           · have hi' := List.getElem?_eq_getElem hi
             refine (apply_ok hE hev (h8.look hi').force hσ).red ?_

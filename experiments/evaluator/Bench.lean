@@ -31,7 +31,7 @@ partial def expr (self : List (Name × Nat)) (depth : Nat) (e : Expr) : M Code :
   | .mdata _ e => expr self depth e
   | .lam _ _ b _ => return .lam (← expr self (depth+1) b)
   | .letE _ _ v b _ => return .letE (← expr self depth v) (← expr self (depth+1) b)
-  | .proj _ i e => return .proj i (← expr self depth e)
+  | .proj S i e => return .proj S i (← expr self depth e)
   | .const c _ => match self.lookup c with
     | some k => return .var (depth + k)
     | none => const c
@@ -59,8 +59,8 @@ partial def build (c : Name) : M Code := do
     let b ← expr [] 0 d.value
     return .glob (Thunk.mk fun _ => eval fuel b [] [])
   | some (.ctorInfo i) =>
-    if i.numParams + i.numFields == 0 then return .glob (Thunk.pure (.ctor ⟨c, i.cidx, 0, 0⟩ []))
-    return .head (.ctor ⟨c, i.cidx, i.numParams, i.numFields⟩)
+    if i.numParams + i.numFields == 0 then return .glob (Thunk.pure (.ctor ⟨c, i.induct, i.cidx, 0, 0⟩ []))
+    return .head (.ctor ⟨c, i.induct, i.cidx, i.numParams, i.numFields⟩)
   | some (.recInfo r) =>
     let rules ← r.rules.toArray.mapM fun rl => return .mk rl.ctor (← expr [(c, 0)] 0 rl.rhs)
     return .head (.elim (c == ``Nat.rec) (r.numParams + r.numMotives + r.numMinors) r.numIndices rules)
