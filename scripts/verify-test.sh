@@ -50,7 +50,11 @@ run_cmd liftTermElabM do
   addDecl (.thmDecl { name := `t, levelParams := [], type := p, value := mkApp3 (.const ``of_decide_eq_true []) p inst refl })
 L
 
-echo 'theorem t : 1 = 2 := by decide' > broken.lean
+cat > broken.lean <<'L'
+theorem t : 1 = 2 := by decide
+theorem x (h : 1 = 1) : 2 = 2 := rfl
+theorem y (h : 1 = 1) : 2 = 2 := rfl
+L
 echo 'theorem t : 1 + 1 = 3 := sorry' > small.lean
 echo 'theorem t : 1 + 1 = 2 := sorry' > two.lean
 # Whoever can write to a file or connect to a socket can replace the exported statement.
@@ -118,16 +122,18 @@ open empty 'opaque «» : Nat := 5' '«» = 7' 'def «» : Nat := 7' rfl
 # imported statement avoids this.
 claim='∀ (a : Array Nat) (h : a.size = 3), a[0] + a[1] = a[1] + a[0]'
 open helper '' "$claim" "theorem helper : $claim := fun _ _ => Nat.add_comm _ _" helper
-mkdir imports
+mkdir -p imports/Blooded
+echo 'def Blooded.one := 1' > imports/Blooded/One.lean
+open below 'import Blooded.One' 'Blooded.one = 1' 'import Blooded.One' rfl
 echo "def Claim : Prop := $claim" > imports/Claim.lean
 open import 'import Claim' Claim "import Claim
 theorem helper : $claim := fun _ _ => Nat.add_comm _ _" helper
 # A folder of imports with a module that has the name of the compiled statement.
 mkdir stale
-echo 'theorem t : 1 + 1 = 2 := sorry' > stale/Blooded.lean
+echo 'theorem t : 1 + 1 = 2 := sorry' > stale/BloodedVerdict.lean
 echo 'theorem t : 1 + 1 = 2 := rfl' > two-right.lean
-for f in imports/Claim stale/Blooded; do
-    "$LEAN_HOME/bin/lean" -R "${f%/*}" -o "$f.olean" "$f.lean" > /dev/null
+for f in imports/{Claim,Blooded/One} stale/BloodedVerdict; do
+    "$LEAN_HOME/bin/lean" -R "${f%%/*}" -o "$f.olean" "$f.lean" > /dev/null
 done
 
 check() { # check <exit code> <pattern> <arguments>
@@ -138,8 +144,9 @@ check() { # check <exit code> <pattern> <arguments>
     echo "ok: $*"
 }
 check 0 '^VERIFIED t by con-leche and con-ron$' statement.lean right.lean t &
+check 0 '^VERIFIED t by con-leche and con-ron$' --together statement.lean right.lean t &
 check 1 'the solution has no constant t' statement.lean name.lean t &
-check 1 'NOT VERIFIED: compile broken.lean failed' statement.lean broken.lean t &
+check 1 ':1:.*: error: ' statement.lean broken.lean t &
 check 0 '^VERIFIED t by' two.lean outside.lean t &
 check 1 'The statement is visible' --no-sandbox two.lean outside.lean t &
 check 0 '^VERIFIED t by' two.lean locked.lean t &
@@ -151,6 +158,7 @@ check 0 '^VERIFIED t by' private-{open,closed}.lean t &
 check 0 '^VERIFIED t by' unnamed-{open,closed}.lean t &
 check 1 'constants that Lean generates' helper-{open,closed}.lean t &
 LEAN_PATH=imports check 0 '^VERIFIED t by' import-{open,closed}.lean t &
+LEAN_PATH=imports check 0 '^VERIFIED t by' below-{open,closed}.lean t &
 check 1 'opaque constant `Float.sin` another value' float.lean prelude.lean t &
 check 1 'opaque constant `` another value' empty-{open,closed}.lean t &
 check 1 'is missing' nothing.lean right.lean t &

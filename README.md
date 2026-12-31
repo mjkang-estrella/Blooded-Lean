@@ -49,7 +49,8 @@ information in the binary identifies its upstream Lean base.
 
 ```sh
 scripts/checkers.sh # once, needs zstd
-export LEAN_PATH=$(cd PROJECT; lake env printenv LEAN_PATH) # imports, built with Lean 4.33.1
+# Build the project of the imports with Lean 4.33.1, again after every change.
+export LEAN_PATH=$(cd PROJECT && lake build >&2 && env -u LEAN_PATH lake env printenv LEAN_PATH)
 scripts/verify.py STATEMENT.lean PROOF.lean THEOREM
 ```
 

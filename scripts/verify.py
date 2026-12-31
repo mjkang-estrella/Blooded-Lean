@@ -28,6 +28,10 @@ LEAN_HOME = pathlib.Path(os.environ.get("LEAN_HOME") or
 # The checkers decline a file with some of these operations unless it has the others too.
 OPERATIONS = ["Nat." + x for x in "add sub mul div mod gcd pow log2 beq ble land lor xor shiftLeft shiftRight".split()]
 
+# Lean puts the name of the module into some names, so both files get the same. Lean would look
+# for imports below this name in the folder of the file, so no project should use it.
+MODULE = "BloodedVerdict"
+
 
 def run(*steps):
     """Run programs at the same time and stop all when one fails.
@@ -43,6 +47,8 @@ def run(*steps):
             children[child.pid] = child, name, command, log
         while children:
             pid, status, usage = os.wait4(-1, 0)
+            if pid not in children:  # a child that this process had before it became Python
+                continue
             child, name, command, log = children.pop(pid)
             child.returncode = os.waitstatus_to_exitcode(status)
             # bwrap does not report what its child used.
@@ -63,7 +69,9 @@ def run(*steps):
 def fail(log, message):
     # Messages of the proof must not look like messages of this script.
     width = max(shutil.get_terminal_size().columns - 2, 20) if sys.stderr.isatty() else 4000
-    for line in log.read_text(errors="replace").splitlines()[-12:]:
+    lines = log.read_text(errors="replace").splitlines()
+    error = next((i for i, line in enumerate(lines) if ": error" in line), None)
+    for line in lines[-12:] if error is None else lines[error:error + 30]:
         line = "".join(c if c.isprintable() else "?" for c in line)
         print("\n".join("| " + part for part in textwrap.wrap(line[:4000], width) or [""]), file=sys.stderr)
     sys.exit(message)
@@ -106,6 +114,8 @@ def main():
     parser.add_argument("--lean", type=pathlib.Path, default=BUILD / "blooded-lean", help="compiler for the proof")
     parser.add_argument("--jobs", type=int, default=8,
                         help="threads of a checker; 0 leaves out the option (default: %(default)s)")
+    parser.add_argument("--together", action="store_true",
+                        help="run the checkers at the same time, which needs the memory of both")
     parser.add_argument("--no-sandbox", action="store_true", help="compile both files with all rights of this process")
     parser.add_argument("--keep", action="store_true", help="keep the exports and logs")
     args = parser.parse_args()
@@ -137,10 +147,9 @@ def main():
         compilers, exporters = [], []
         for source, side, lean in [(args.statement, "statement", LEAN_HOME / "bin/lean"),
                                    (args.proof, "proof", args.lean.absolute())]:
-            # Lean puts the name of the module into some names, so both files get the same.
             folder = work / side
             folder.mkdir()
-            shutil.copyfile(source, folder / "Blooded.lean")
+            shutil.copyfile(source, folder / f"{MODULE}.lean")
             cage = []
             if not args.no_sandbox:
                 cage = ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
@@ -151,11 +160,11 @@ def main():
                 cage += ["--bind", folder, folder, "--chdir", folder,
                          "--unshare-all", "--die-with-parent", "--new-session", "--as-pid-1", "--"]
             log = work / f"{side}.log"
-            compilers.append((f"compile {source.name[:24]}",
-                              [*cage, lean, "-R", folder, "-o", folder / "Blooded.olean", folder / "Blooded.lean"],
+            compilers.append((f"compile the {side}",
+                              [*cage, lean, "-R", folder, "-o", folder / f"{MODULE}.olean", folder / f"{MODULE}.lean"],
                               log, base | {"LEAN_PATH": path}, None))
-            exporters.append((f"export {source.name[:25]}",
-                              [*cage, exporter, "Blooded", "--", *OPERATIONS, args.theorem],
+            exporters.append((f"export the {side}",
+                              [*cage, exporter, MODULE, "--", *OPERATIONS, args.theorem],
                               log, base | {"LEAN_PATH": f"{folder}:{path}"}, work / f"{side}.export"))
         run(*compilers)
         run(*exporters)
@@ -167,7 +176,9 @@ def main():
         # The main theorems of the checkers speak of the arguments `--compare -- STATEMENT PROOF`.
         # The number of threads is not among them. It has no influence on the verdict.
         jobs = [f"--jobs={args.jobs}"] if args.jobs else []
-        run(*((c.name, [c, "--compare", *jobs, "--", *files], work / f"{c.name}.log", base, None) for c in checkers))
+        steps = [(c.name, [c, "--compare", *jobs, "--", *files], work / f"{c.name}.log", base, None) for c in checkers]
+        for group in [steps] if args.together else [[step] for step in steps]:
+            run(*group)
         for checker in checkers:
             log = work / f"{checker.name}.log"
             # The checkers name every axiom and everything with `sorry` that the proof supplies.
@@ -178,7 +189,8 @@ def main():
             if terms := [f"{kind} {name}" for kind, name in supplied if kind != "theorem"]:
                 fail(log, f"{args.statement} leaves open what this means: {', '.join(terms)}")
         if (name := changed_opaque(*files)) is not None:
-            sys.exit(f"The proof may give the opaque constant `{name}` another value than {args.statement}")
+            sys.exit(f"The proof may give the opaque constant `{name}` another value than {args.statement}.\n"
+                     "A lemma with `sorry` before it also prevents the comparison, see docs/trust.md.")
     finally:
         if args.keep:
             print(f"Files in {work}")

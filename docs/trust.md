@@ -39,8 +39,9 @@ This remains to trust:
 - **The imports of the statement.** Their definitions, instances, notation, macros and
   options decide what the text of the statement means. They are taken as `.olean` files
   from `LEAN_PATH`. The checkers check the proofs in them again, but nobody compares
-  them with a source text. Build them with official Lean from sources that you trust.
-  `set_option pp.all true in #check @THEOREM` shows what Lean understood.
+  them with a source text. Build them with official Lean from sources that you trust, and
+  again after every change. To see what Lean understood, add
+  `set_option pp.all true in #check @THEOREM` and run official `lean` on the file.
 - **The way to the checkers.** [lean4export](https://github.com/leanprover/lean4export)
   writes the statement to a file. `checkers.sh` and `verify.py` choose the programs,
   the files and the arguments and read the answer. Bubblewrap and the operating system
@@ -79,6 +80,10 @@ of `THEOREM._proof_1`, and the checkers report another type. The safe way is a s
 `theorem t : Goal`, with `def Goal : Prop := ...` in a module that both files import.
 Lemmas inside of the proof (`have`) do no harm either.
 
+A definition in the statement may use a lemma with `sorry`. The two exports then differ
+from the proof of this lemma on, so the script cannot compare an opaque constant that
+comes later, and refuses. Prove the lemma in `STATEMENT.lean` or in an import.
+
 **Sandbox.** A Lean file can run any program while it is compiled. A proof could replace
 the exported statement or the checkers, or ask a service of the desktop to do it. With a
 forged `.olean` file it can also run a program during the export. The script compiles and
@@ -103,9 +108,12 @@ this proof. Besides Lean's three axioms they accept `Lean.trustCompiler`,
 `Lean.ofReduceBool` and `Lean.ofReduceNat`. They read them as statements that hold in the
 model and run no compiled code. `native_decide` is refused.
 
-**Threads.** The script passes `--jobs=8`, which is not among the arguments in the
+**Threads and memory.** The script passes `--jobs=8`, which is not among the arguments in the
 theorem. Both checkers document that the verdict does not depend on it. `--jobs 0` leaves
 the option out. con-leche then uses all processors and more memory, con-ron at most 16.
+Proofs with large computations can need much memory, see
+[measurements](measurements.md#final-verdict). A smaller number of threads needs less. The
+checkers run one after the other unless you pass `--together`.
 
 [verify-test.sh](../scripts/verify-test.sh) covers proofs that must be refused: another
 statement, a redefined name, `sorry`, additional axioms, `native_decide`, a false theorem
